@@ -56,8 +56,12 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.cache import ArraysCache
-from mlx_lm.models.gated_delta import (compute_g, gated_delta_kernel, gated_delta_ops,
-                                       normalize_qk)
+try:
+    from mlx_lm.models.gated_delta import (compute_g, gated_delta_kernel, gated_delta_ops,
+                                           normalize_qk)
+except ImportError:  # newer mlx-lm
+    from mlx_lm.kernels.gated_delta import gated_delta_kernel
+    from mlx_lm.layers.recurrent import compute_g, gated_delta_ops, normalize_qk
 
 ROLLBACK_MODES = ("replay", "capture", "reforward")
 

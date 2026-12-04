@@ -12,4 +12,7 @@ Modules:
 from .decode import GenResult, greedy_generate, speculative_generate
 from .drafters import DraftModelDrafter, Drafter, HybridDrafter, NgramDrafter, NoDrafter
 from .model import ForwardOutput, SpecModel
-from .mtp import MTPDrafter, MTPHead, load_mtp_head
+try:  # Qwen3.8 MTP; needs the mlx-lm version it was written against
+    from .mtp import MTPDrafter, MTPHead, load_mtp_head
+except ImportError:
+    pass

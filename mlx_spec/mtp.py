@@ -35,7 +35,10 @@ from typing import List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.base import create_attention_mask
+try:
+    from mlx_lm.models.base import create_attention_mask
+except ImportError:  # newer mlx-lm
+    from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.models.cache import KVCache
 from mlx_lm.models.qwen3_5 import DecoderLayer
 
