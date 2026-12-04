@@ -43,3 +43,19 @@ Run: `.venv/bin/python scripts/q4_chat.py` (k=3, vocab 32768), bench:
 Speculative output is the same model but not token-identical to plain decode:
 verify batches (T=3/4) round differently in bf16 than T=1, so greedy paths
 diverge after some tokens (same as any batched verify on this MoE).
+
+## Next: hand-written Metal kernels (plan, 2026-12-04)
+
+Measured T=1 block times (40 layers, isolated): MoE 12 ms (floor 7.6), attention
+6.1 (3.3), hc mixers 5.6 (3.9), GDN 12.5 (11.7), lm_head 5.0 (4.5). Verify at
+T=3 adds ~10 ms, mostly MoE expert reads (SwitchGLU 1.8 -> 4.3 ms per 10 layers).
+
+Candidates, biggest gap first:
+1. MoE block in 1-2 kernels: router matvec + top-8 + softmax + shared-expert
+   gate/up + silu, then expert gate/up/down via gather; T<=4 rows sharing weight
+   reads (union of experts across the verify rows).
+2. GatedResidual (hc mixer): rmsnorm per stream + down matvec + silu + up matvec +
+   sigmoid + weighted stream mean + inject, fused (80 per token, ~70 us each now).
+3. Attention extras: q/k norm + rope + gate + indexer for short contexts.
+Validate each kernel against the eager module (max |diff| and greedy outputs),
+benchmark with scripts/q4_bench.py --compile, and close gaze.py for clean numbers.
