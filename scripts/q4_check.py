@@ -22,6 +22,8 @@ model_dir = ROOT / "models/qwen4-unc-oq4e"
 model, config, store, raw_mtp = qwen4.load(model_dir)
 print(f"active {mx.get_active_memory() / 1e9:.1f} GB", flush=True)
 spec = qwen4.Q4Spec(model)
+# training mode would turn the attention layers' sparse prefill kernel off (cost then grows with the context)
+assert not model.training and not model.model.layers[spec.fa_idx].self_attn.training
 tok = AutoTokenizer.from_pretrained(ROOT / "models/qwen4-tok")
 
 # 1. store vs direct dequant of one shard

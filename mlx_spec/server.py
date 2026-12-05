@@ -840,7 +840,9 @@ class Job:
 
 
 class Worker:
-    def __init__(self, build: Callable[[], Engine], log=True):
+    def __init__(self, build: Callable[[], Engine], log=True, tick: float = 0.0):
+        """``tick`` > 0: call ``engine.idle()`` every ``tick`` seconds while no job runs."""
+        self.tick = tick
         self.jobs: "queue.Queue[Job]" = queue.Queue()
         self.engine: Optional[Engine] = None
         self.error = None
@@ -863,7 +865,14 @@ class Worker:
             return
         self.ready.set()
         while True:
-            job = self.jobs.get()
+            try:
+                job = self.jobs.get(timeout=self.tick) if self.tick > 0 else self.jobs.get()
+            except queue.Empty:
+                try:
+                    self.engine.idle()
+                except Exception:
+                    traceback.print_exc()
+                continue
             if job is None:
                 return
             self._serve(job)

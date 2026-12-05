@@ -73,12 +73,13 @@ class Q4Engine:
     on_tokens, cancelled) -> server.GenResult`` on a cache kept across requests."""
 
     def __init__(self, spec: qwen4.Q4Spec, head: qwen4.Q4MTPHead, tokenizer, eos, k: int = 2,
-                 conf: float = 0.35, vocab: int = 65536, max_context: int = 32768, max_snapshots: int = 6,
-                 max_slots: int = 2):
+                 conf: float = 0.35, vocab: int = 65536, max_context: int = 65536, max_snapshots: int = 6,
+                 max_slots: int = 2, keep_warm: float = 1800.0):
         self.spec, self.head, self.tokenizer = spec, head, tokenizer
         self.eos = set(eos)
         self.k, self.max_context, self.max_snapshots = k, max_context, max_snapshots
         self.max_slots = max_slots
+        self.keep_warm, self.last_used, self._one = keep_warm, time.monotonic(), mx.array([1.0])
         self.d = qwen4.Q4MTPDrafter(spec, head, vocab=mx.arange(vocab, dtype=mx.uint32) if vocab else None,
                                     conf=conf)
         self.embed = spec.inner.embed_tokens
@@ -91,6 +92,40 @@ class Q4Engine:
         self.slots: List[_Slot] = []
         self.slot = None
         self.reset()
+
+    # --------------------------------------------------------------- idle
+    # macOS unwires the model's buffers about a second after the GPU goes idle, and
+    # with little free memory (22-24 GB of model next to the user's apps) compresses
+    # them within seconds: the next request then waits 9-66 s (measured) before its
+    # first pass. Any GPU work keeps the residency set wired, so the worker runs a
+    # one-element op every ``IDLE_TICK`` seconds for ``keep_warm`` seconds after the
+    # last request (a tick every 0.5 s: next pass 0.04 s; every 5 s: 0.5 s; none: 9 s).
+    IDLE_TICK = 0.5
+
+    def idle(self):
+        if self.keep_warm < 0 or time.monotonic() - self.last_used < self.keep_warm:
+            mx.eval(self._one + 1)
+
+    def _trim_slots(self, need: int):
+        """Keep at most ``max_context`` tokens across slots when the active one is
+        about to hold ``need``: the attention caches are 28 KB per token (1.5 GB for
+        a 53k-token conversation), so the least recently used other slots go first."""
+        total = need + sum(len(sl.tokens) for sl in self.slots if sl is not self.slot)
+        for sl in sorted((sl for sl in self.slots if sl is not self.slot and sl.tokens), key=lambda sl: sl.used):
+            if total <= self.max_context:
+                break
+            total -= len(sl.tokens)
+            self.slots[self.slots.index(sl)] = _Slot(self.spec, self.d)
+
+    @staticmethod
+    def _shrink(c):
+        """Give back attention-cache rows far past the kept length (a conversation
+        that was cut back, e.g. compacted by the client)."""
+        for kv in (c[0], c[1]):
+            if kv.keys is not None and kv.keys.shape[2] - kv.offset > 2 * qwen4.KV_STEP:
+                n = max(1, -(-kv.offset // qwen4.KV_STEP)) * qwen4.KV_STEP
+                kv.keys, kv.values = mx.contiguous(kv.keys[..., :n, :]), mx.contiguous(kv.values[..., :n, :])
+                mx.eval(kv.keys, kv.values)
 
     # ------------------------------------------------------------ session
     # Slots: a client like opencode interleaves a small request with a different
@@ -191,6 +226,8 @@ class Q4Engine:
         # MTP head entry i is the pair (hidden_i, token_{i+1}): the reused prefix holds P - 1 of them
         hc = self.d.cache
         hc.trim(hc[0].offset - (P - 1))
+        for c in [c for c in self.cache if not isinstance(c, qwen4.Q4Cache)] + [hc]:
+            self._shrink(c)
         self.snaps[:] = [s for s in self.snaps if s.pos <= P]
 
     def _prefill(self, prompt, P, L, B, S0=None):
@@ -202,6 +239,9 @@ class Q4Engine:
         s, logits = P, None
         while s < L:
             e = min(s + PREFILL_STEP, next(c for c in cuts if c > s))
+            if e < L:
+                # the next chunk's n-gram rows come off the SSD while the GPU runs this one
+                self.spec.ahead(prompt[max(0, e - 4):e], prompt[e:min(e + PREFILL_STEP, next(c for c in cuts if c > e))])
             out = self.spec.forward(mx.array(prompt[s:e], mx.uint32), self.cache, last_logits_only=True)
             self.spec.commit(self.cache, e - s)
             # head pairs (hidden_{i-1}, token_i) for the tokens of this chunk
@@ -234,6 +274,8 @@ class Q4Engine:
         except BaseException:
             self.reset()  # the cache may be half-updated
             raise
+        finally:
+            self.last_used = time.monotonic()
 
     def _generate(self, prompt, params, on_tokens, cancelled):
         L = len(prompt)
@@ -259,8 +301,11 @@ class Q4Engine:
         # turn re-renders this assistant turn and may tokenize its start differently.
         B = max((i for i in range(P + 1, L) if prompt[i] == self.im_start), default=None)
         last_logits = snap.logits if snap is not None and snap.pos == L else None
+        self._trim_slots(L)
         if P < L:
             last_logits = self._prefill(prompt, P, L, B, S0)
+            if L - P >= PREFILL_STEP:
+                mx.clear_cache()  # chunk-sized buffers (up to CACHE_LIMIT) that decoding never reuses
         res = S.GenResult([], L, P, 0.0, 0.0)
         if max_new <= 0:
             res.prompt_s = time.perf_counter() - t0
@@ -548,7 +593,7 @@ def add_args(p: argparse.ArgumentParser):
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8082)
     p.add_argument("--alias", default="qwen4", help="model name reported to clients")
-    p.add_argument("--max-context", type=int, default=32768, help="prompt + generated tokens")
+    p.add_argument("--max-context", type=int, default=65536, help="prompt + generated tokens")
     p.add_argument("--dense", default="all=6", help='requantize dense matrices at load ("" keeps the 8-bit ones; '
                    "see notes/qwen4.md)")
     p.add_argument("--k", type=int, default=2, help="MTP drafts per round (0: plain decoding)")
@@ -562,6 +607,9 @@ def add_args(p: argparse.ArgumentParser):
     p.add_argument("--top-k", type=int, default=40)
     p.add_argument("--top-p", type=float, default=0.95)
     p.add_argument("--min-p", type=float, default=0.05)
+    p.add_argument("--keep-warm", type=float, default=1800.0,
+                   help="seconds after the last request during which the model is kept wired in memory "
+                        "(idle, macOS compresses it and the next request waits up to a minute); -1: always, 0: never")
     p.add_argument("--no-fast", action="store_true", help="stock MLX ops instead of the hand-written kernels")
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--verbose", action="store_true", help="log every HTTP request")
@@ -593,7 +641,7 @@ def build_engine(a) -> Q4Engine:
         if isinstance(i, int) and i >= 0:
             eos.add(i)
     eng = Q4Engine(spec, head, tok, eos, k=a.k, conf=a.conf, vocab=a.vocab, max_context=a.max_context,
-                   max_snapshots=a.snapshots, max_slots=a.slots)
+                   max_snapshots=a.snapshots, max_slots=a.slots, keep_warm=a.keep_warm)
     if not a.no_warmup:
         # compiles the kernel variants (1-3 rows, with and without a rollback) before the first request
         ids = tok.encode("<|im_start|>user\nCount from one to twenty in words.<|im_end|>\n<|im_start|>assistant\n"
@@ -607,7 +655,7 @@ def build_engine(a) -> Q4Engine:
 def serve(a):
     t0 = time.time()
     print(f"[serve] loading {a.model} ...", file=sys.stderr, flush=True)
-    worker = S.Worker(lambda: build_engine(a))
+    worker = S.Worker(lambda: build_engine(a), tick=Q4Engine.IDLE_TICK if a.keep_warm else 0.0)
     defaults = S.SamplingParams(a.temp, a.top_k, a.top_p, a.min_p)
     size = sum(f.stat().st_size for f in Path(a.model).glob("*.safetensors"))
     app = Q4App(worker, a.alias, f"mtp:k={a.k}:conf={a.conf}:vocab={a.vocab}", a.max_context, defaults,

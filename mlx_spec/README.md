@@ -229,20 +229,26 @@ A second target, the MoE / gated-delta / hyper-connection Qwen4 with its
 Server (OpenAI API at `/v1`, Ollama API at `/api`, port 8082), `q4_server.py`:
 
 ```
-scripts/q4_serve.sh                                      # ~15 s to load; --think, --dense "", --max-context N ...
+scripts/q4_serve.sh                                      # ~15 s to load; --think, --dense "", --max-context N, --keep-warm S
 opencode -m qwen4-local/qwen4                            # provider "qwen4-local" in ~/.config/opencode/opencode.jsonc
 OLLAMA_HOST=127.0.0.1:8082 ollama run qwen4              # the ollama CLI as a client of this server
 .venv/bin/python tests/smoke_q4_server.py                # against the running server
+.venv/bin/python tests/long_q4_server.py                 # 6k / 20k / 60k-token prompts (a few minutes)
 ```
 
 It keeps two conversations cached (the 30 gated-delta states are snapshotted at
 turn boundaries and at the end of the system prompt), so an agent's long prompt
-is read once (~400 tok/s) and later turns and new sessions only read what is new.
+is read once (~500 tok/s at any length up to the 65536-token limit) and later
+turns and new sessions only read what is new. Context costs 28 KB of memory per
+token (1.5 GB at 53k). For `--keep-warm` seconds after a request (default 1800)
+the model stays wired in memory; later macOS may compress it and the next
+request then waits up to a minute.
 
 - `q4_kernels.py`: hand-written Metal kernels for passes of up to 6 rows (mixer,
   gated-delta layer, MoE, attention projections), 4/5/6/8-bit weights.
 - `q4_fast.py`: wires them per layer; `install(spec)` switches `Q4Spec.forward`
   to them for short passes, prefill stays on mlx-lm's ops.
+- `q4_io.py`: the n-gram table's row reads in C (built with `cc` on first use).
 - `qwen4.py`: loader (`load`), in-memory requantization (`requantize`), rollback
   caches, MTP head and drafters, `fused_generate` (drafting and accept/reject
   on the GPU, one sync per round).

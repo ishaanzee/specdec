@@ -268,6 +268,72 @@ run qwen4`). opencode: provider `qwen4-local` in `~/.config/opencode/opencode.js
 - `tests/smoke_q4_server.py` checks chat, streaming, tool calls, the cache cases
   and the Ollama endpoints against a running server.
 
+## Long prompts (2026-12-05)
+
+Reading a prompt got slower the longer it was (479 tok/s for a 512-token chunk
+at 0.5k of context, 394 at 12k, 284 at 29k), the server refused prompts over
+32768 tokens, and with a long conversation cached a request after an idle minute
+waited about a minute. Four causes:
+
+- **The model was in training mode.** `qwen4.load` builds the model itself and
+  never called `model.eval()` (mlx-lm's `load` does). In training mode
+  mlx-lm's attention skips its sparse prefill kernel (`kernels/sparse_attention`,
+  each query over its 2052 selected keys) and runs masked dense attention over
+  the whole context, so the 10 attention layers cost 101 ms per 512-token chunk
+  at 0.5k, 412 ms at 12k and 896 ms at 29k (now 106 / 177 / 220 ms). `load`,
+  `load_mtp_head` and `Q4Spec` now set eval mode; `scripts/q4_check.py` asserts it.
+  Outputs: identical up to 2048 tokens of context; past it the two paths agree
+  on the top token for 96.4% of 3088 positions (the model's own batch-shape
+  noise floor is 93.8%), KL 0.005, NLL 1.4683 vs 1.4670.
+- **The GPU waited for the n-gram table.** A 512-token chunk needs 8192 table
+  rows = 24576 small SSD reads, 0.13-0.19 s cold (bound by the SSD) out of a
+  1.07 s chunk, and the table is needed at layer 1. `Q4Spec.ahead` starts the
+  next chunk's read while the GPU runs the current one. From Python threads that
+  made prefill slower (460 vs 484 tok/s): 16 threads in the interpreter take the
+  GIL from the thread that builds the graph. `q4_io.py` does the reads in C on a
+  GCD queue (compiled once with `cc` into `~/.cache/mlx_spec`; warm rows 18 ms
+  instead of 104 ms, the Python path stays as the fallback).
+- **KV buffers grew 256 tokens at a time**, each growth copying them whole
+  (1.7 GB of copies per 256 tokens at 64k). Now 4096 (`qwen4.KV_STEP`).
+- **macOS compressed the idle model.** MLX's wired limit only holds while the
+  GPU is busy: about a second after the last pass the buffers are unwired, and
+  with 23-24 GB of model next to 12 GB of other apps on a 36 GB machine they are
+  compressed within seconds. The next request then waited 9 s (22 GB, standalone)
+  to 53-66 s (server with a 53k-token conversation) before its first pass. A
+  one-element GPU op every 0.5 s keeps everything wired (next pass 0.04 s; every
+  5 s: 0.5 s). The server's worker does that for `--keep-warm` seconds after the
+  last request (default 1800; -1 always, 0 never).
+
+Result, same machine and day:
+
+| | before | after |
+|---|---|---|
+| 512-token chunk at 0.5k / 12k / 29k of context, eval mode alone | 479 / 394 / 284 tok/s | 479 / 458 / 450 tok/s |
+| prefill by segment, all fixes: up to 8k / 8-16k / 16-31k | 391-443 / 384 / 274-341 tok/s | 491-511 / 511 / 483 tok/s |
+| opencode's 11.26k-token prompt, first read | 25 s (442 tok/s) | 22.0 s (513 tok/s) |
+| 16.5k-token prompt through the server | ~41 s (from the segment rates) | 32.6 s (504 tok/s) |
+| 51.7k-token prompt | refused (limit 32768) | 106 s (488 tok/s) |
+| follow-up after 150 s idle, 52k conversation cached | 53-66 s to the first token | 0.19 s |
+
+Past 31k prefill runs at 458 tok/s (31-64k segment). Decode barely depends on the context: a 3-row pass is 36.2 ms at 1.5k,
+39.5 ms at 16k, 40.9 ms at 64k (attention caches padded with random rows); the
+server generated 49-52 tok/s at 5-16k and 44-49 tok/s at 52k.
+
+- `--max-context` is now 65536 (opencode's entry too). Memory is 28 KB per token
+  of context (keys, values and indexer keys of 11 attention caches): 1.5 GB at
+  53k, 23.1 GB active in total. The slots together hold at most `--max-context`
+  tokens (the least recently used other conversation is dropped), and the
+  buffer cache is cleared after a long read.
+- What is left in prefill is compute: a chunk is ~3.0 TFLOP (experts 1.03, the
+  gated-delta projections 1.03, mixers 0.35, attention 0.46, shared expert 0.13)
+  and runs at ~2.9 TFLOPS; a plain fp16 GEMM on this GPU reaches 5.8.
+- What is left in decode at long context: the attention layers past the 2048-token
+  budget run mlx-lm's ops (indexer scores, top-k, gather) instead of `att_in` /
+  `att_out`, +0.33 ms per layer on a 3-row pass (~8%).
+- `tests/long_q4_server.py`: documents of 6k / 20k / 60k tokens with a planted
+  fact near the start; checks the answer, that reading speed holds with length
+  and that the follow-up is cached. `tests/test_q4_io.py`: the C reader.
+
 ## Kernel plan as written before the work (2026-12-04)
 
 Measured T=1 block times (40 layers, isolated): MoE 12 ms (floor 7.6), attention

@@ -24,6 +24,7 @@ import json
 import mmap
 import os
 import struct
+import threading
 from pathlib import Path
 from typing import List, Optional
 
@@ -38,7 +39,7 @@ from mlx_lm.models.qwen4_exp import checkpoint as C4
 from mlx_lm.models.qwen4_exp import layers as L4
 from mlx_lm.utils import _get_classes, infer_quant_config, load_config
 
-from . import q4_fast
+from . import q4_fast, q4_io
 from .model import ForwardOutput
 
 NGRAM_KEY = ".ple.ple_embedding.ngram_embedding."
@@ -124,6 +125,8 @@ class NgramStore:
                     self._mm[a.filename] = mmap.mmap(fd, 0, prot=mmap.PROT_READ)
                     os.close(fd)
         self._loc = [[(a.filename, a.offset, a.strides[0]) for a in arrs] for arrs in (self.w, self.s, self.b)]
+        self._lock = threading.Lock()
+        self.ahead, self._ahead_pool = None, None   # (key, future) of a read started for a later pass
 
     def prefetch(self, shard: np.ndarray, local: np.ndarray):
         pg = mmap.PAGESIZE
@@ -140,17 +143,28 @@ class NgramStore:
     # ``pread`` from a few threads reads them in parallel (0.25 s).
     PREAD_MIN = 256
     PREAD_THREADS = 16
+    PREAD_SLICES = 64   # concurrent reads of the C helper
 
     def _pread(self, shard: np.ndarray, local: np.ndarray, outs):
         from concurrent.futures import ThreadPoolExecutor
 
-        if getattr(self, "_pool", None) is None:
-            self._pool = ThreadPoolExecutor(self.PREAD_THREADS)
-            self._fds = {}
-            for loc in self._loc:
-                for path, _, _ in loc:
-                    if path not in self._fds:
-                        self._fds[path] = os.open(path, os.O_RDONLY)
+        with self._lock:
+            if getattr(self, "_pool", None) is None:
+                self._fds = {}
+                for loc in self._loc:
+                    for path, _, _ in loc:
+                        if path not in self._fds:
+                            self._fds[path] = os.open(path, os.O_RDONLY)
+                # per array (weight, scales, biases), by shard: file descriptor, offset of row 0, row bytes
+                self._tab = [(np.array([self._fds[l[0]] for l in loc], np.int32), np.array([l[1] for l in loc], np.int64),
+                              loc[0][2]) for loc in self._loc]
+                self._pool = ThreadPoolExecutor(self.PREAD_THREADS)
+        # In C without the GIL when the helper builds (warm rows: 18 ms for 8192 instead
+        # of 104 ms; cold rows are bound by the SSD either way, 0.13-0.19 s).
+        if q4_io.lib() is not None and all(
+                q4_io.pread_rows(fd[shard], off[shard] + local * rb, o, self.PREAD_SLICES)
+                for (fd, off, rb), o in zip(self._tab, outs)):
+            return
         M = shard.size
         views = [o.view(np.uint8).reshape(M, -1) for o in outs]
         sh_l, r_l = shard.tolist(), local.tolist()
@@ -173,6 +187,23 @@ class NgramStore:
 
     def lookup(self, g: np.ndarray) -> mx.array:
         """Rows ``g`` ([M] global row ids) -> [M, head_dim] dequantized."""
+        return self.finish(*self.read(g))
+
+    def read_ahead(self, key: bytes, g: np.ndarray):
+        """Start ``read(g)`` on a thread for a later pass identified by ``key``."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        if self._ahead_pool is None:
+            self._ahead_pool = ThreadPoolExecutor(1)
+        self.ahead = (key, self._ahead_pool.submit(self.read, g))
+
+    def take_ahead(self, key: bytes):
+        """The rows read ahead for ``key`` (waits for them), or None."""
+        ah, self.ahead = self.ahead, None
+        return ah[1].result() if ah is not None and ah[0] == key else None
+
+    def read(self, g: np.ndarray):
+        """The packed rows ``g`` as numpy arrays (no MLX calls: safe on a thread)."""
         g = g.reshape(-1)
         shard = np.searchsorted(self.starts, g, side="right") - 1
         local = g - self.starts[shard]
@@ -196,6 +227,9 @@ class NgramStore:
                 sh = shard[grp[0]]
                 r = local[grp]
                 w[grp], s[grp], b[grp] = self.w[sh][r], self.s[sh][r], self.b[sh][r]
+        return w, s, b
+
+    def finish(self, w, s, b) -> mx.array:
         sc, bi = _to_mx(s, self.sdtype), _to_mx(b, self.sdtype)
         if self.weight_scale is not None:
             sc, bi = sc * self.weight_scale, bi * self.weight_scale
@@ -251,9 +285,23 @@ class CPUNgram(nn.Module):
             cache[3] = mx.array((history[:, -(n - 1):] ^ eos).astype(np.int32))
             if isinstance(cache, Q4Cache):
                 cache.pend_hist = history
-        rows = self.rows(history)
-        emb = self._store.lookup(rows.reshape(-1))
+        got = self._store.take_ahead(history.tobytes())
+        if got is not None:
+            emb = self._store.finish(*got)
+        else:
+            emb = self._store.lookup(self.rows(history).reshape(-1))
         return emb.reshape(B, S, -1)
+
+    def ahead(self, before, tokens):
+        """Start the table read of a later pass over ``tokens`` that follows the
+        tokens ``before`` (its last n - 1 matter). A prefill chunk reads 8192 rows
+        from the SSD (0.15-0.19 s); started one chunk early, the GPU never waits."""
+        if len(tokens) <= self._store.PREAD_MIN:
+            return
+        n = self.n
+        prev = ([self.eos] * (n - 1) + [int(t) for t in before[-(n - 1):]])[-(n - 1):]
+        history = np.array([prev + [int(t) for t in tokens]], np.int64)
+        self._store.read_ahead(history.tobytes(), self.rows(history).reshape(-1))
 
 
 # ------------------------------------------------------------- rollback cache
@@ -442,6 +490,10 @@ def load(path: str | Path, offload_ngram: bool = True):
     nn.quantize(model, group_size=qcfg.get("group_size", 64), bits=qcfg.get("bits", 4),
                 mode=qcfg.get("mode", "affine"), class_predicate=pred)
     model.load_weights(list(weights.items()), strict=True)
+    # Inference mode: in training mode (the nn.Module default) the attention layers
+    # skip their sparse prefill kernel and attend over the whole context with a mask
+    # (10 -> 90 ms per layer for a 512-token chunk at 29k tokens).
+    model.eval()
     mx.eval(model.parameters())
     # Keep the weights resident: unwired, macOS compresses/swaps them between
     # passes and every step pays for it (mlx-lm's generate does the same).
@@ -522,12 +574,25 @@ def requantize(model, spec, head=None) -> float:
 
 
 # ------------------------------------------------------------ spec wrapper
+KV_STEP = 4096
+
+
+def attention_cache() -> CacheList:
+    """(keys / values, indexer keys) of one attention layer. The buffers grow
+    ``KV_STEP`` tokens at a time: every growth copies them whole, and at mlx-lm's
+    256 that is 1.7 GB of copies per 256 tokens once the context is 64k."""
+    kv, idx = KVCache(), KVCache()
+    kv.step = idx.step = KV_STEP
+    return CacheList(kv, idx)
+
+
 class Q4Spec:
     def __init__(self, model):
         self.model = model
         self.lm = model
         self.inner = model.model
         self.args = model.args.text
+        model.eval()  # see ``load``: training mode turns the sparse prefill kernel off
         self.hc = self.args.hc_count
         for layer in self.inner.layers:
             if layer.layer_type == "linear_attention" and not isinstance(layer.linear_attn, RollbackGDN4):
@@ -542,7 +607,7 @@ class Q4Spec:
         caches = []
         for layer in self.inner.layers:
             if layer.layer_type == "full_attention":
-                caches.append(CacheList(KVCache(), KVCache()))
+                caches.append(attention_cache())
             else:
                 caches.append(Q4Cache(2 if layer.ple is None else 4, eos=self.eos))
         return caches
@@ -565,9 +630,22 @@ class Q4Spec:
         logits = self.lm.lm_head(sample[:, -1:] if last_logits_only else sample)
         return ForwardOutput(tokens, logits[0], h[0], sample[0])
 
-    def prefill(self, tokens: mx.array, cache: List, step: int = 2048) -> ForwardOutput:
+    def ahead(self, before, tokens) -> None:
+        """Start the n-gram table read of a later pass over ``tokens`` (token ids;
+        ``before``: the tokens in front of it) in the background."""
+        for layer in self.inner.layers:
+            if layer.ple is not None and isinstance(layer.ple.ple_embedding, CPUNgram):
+                layer.ple.ple_embedding.ahead(before, tokens)
+
+    def prefill(self, tokens: mx.array, cache: List, step: int = 2048, before=()) -> ForwardOutput:
+        """``before``: the last tokens already in ``cache`` (only for the read-ahead)."""
         outs = []
+        toks = list(before[-4:]) + tokens.tolist()
+        nb = len(toks) - tokens.size
         for s in range(0, tokens.size, step):
+            nxt = nb + s + step
+            if nxt < len(toks):
+                self.ahead(toks[max(0, nxt - 4): nxt], toks[nxt: nxt + step])
             out = self.forward(tokens[s: s + step], cache)
             self.commit(cache, out.tokens.size)
             mx.eval(out.logits, out.hidden, out.normed, [c.state for c in cache])
@@ -682,6 +760,7 @@ def load_mtp_head(spec: Q4Spec, raw: dict, fold: bool = True) -> Q4MTPHead:
 
     nn.quantize(head, class_predicate=pred)
     head.load_weights(list(w.items()), strict=True)
+    head.eval()
     mx.eval(head.parameters())
     head.folded = fold
     return head
@@ -723,7 +802,7 @@ class Q4MTPDrafter:
         return self.vocab[t] if self.vocab is not None else t
 
     def make_cache(self):
-        return CacheList(KVCache(), KVCache())
+        return attention_cache()
 
     def start(self, prompt: List[int], prefill: ForwardOutput):
         hs = prefill.hidden
