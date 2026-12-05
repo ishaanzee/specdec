@@ -229,6 +229,10 @@ never be drafted; 65536 rows leaves 2.0% (50.4 -> 51.4 tok/s, default now),
 optimum: with the measured costs (31.6 ms base, 7.3 ms per row) thresholds
 0.35-0.55 are within 0.4%, gating the first draft or a gated third one +0.6%.
 
+In-chain cost of a linear layer's parts at T=1 (ablation, 8-bit, us per layer
+against reads at 125 GB/s): mixers 89 (72), MoE 154 (148), gated-delta 328 (319).
+The linear layers are within 6% of the read floor; the kernels are done there.
+
 What bounds it now: the bytes of a pass (2.58 GB at `all=6`: gated-delta
 projections 32%, experts 22%, output head 16%, mixers 11%, attention 9%) and
 the MTP head's accuracy (81% / 46% at depth 1 / 2) against 14 MB of expert
