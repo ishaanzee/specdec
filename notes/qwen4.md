@@ -165,6 +165,11 @@ Quality, 9690 tokens of prose + code, against the original evaluated in one
 | gdn=5, att=5, hc=6, shared=6 | -598 MB | +0.69% +- 0.40% | 90.4% | 0.046 |
 | gdn=5, att=4, hc=6, shared=6 | -633 MB | -0.03% +- 0.47% | 88.4% | 0.068 |
 
+The output head (413 MB per pass, 3.28 ms at 6 bits, memory-bound in MLX's own
+kernel: 2.76 ms at 5 bits, 2.34 at 4) is not worth lowering: `head=5` alone is
++0.35% +- 0.12% (a small but real loss, the head acts on the logits directly),
+`all=6,head=4` +1.33% +- 0.41%. Available as `--dense all=6,head=5`.
+
 Single groups on 4080 tokens: the mixers are the sensitive ones (hc 4-bit g64
 +39.5% ppl, 4-bit g32 +6.5%, 5-bit +1.9%); gdn / att / shared at 4-bit g32 are
 within +1%; lm_head 5-bit +0.6% (KL 0.007), everything at 5-bit +2.5%, at 4-bit
@@ -220,7 +225,15 @@ Real rounds of the fused loop at `all=6`: 31.6 ms with no draft, 38.9 with one,
 46.2 with two: 7.3 ms per verify row on this machine state against a ~29 ms
 pass. Draft vocabulary: 7.3% of generated tokens have ids >= 32768 and could
 never be drafted; 65536 rows leaves 2.0% (50.4 -> 51.4 tok/s, default now),
-98304 costs more than it gains.
+98304 costs more than it gains. The confidence gate is flat around its
+optimum: with the measured costs (31.6 ms base, 7.3 ms per row) thresholds
+0.35-0.55 are within 0.4%, gating the first draft or a gated third one +0.6%.
+
+What bounds it now: the bytes of a pass (2.58 GB at `all=6`: gated-delta
+projections 32%, experts 22%, output head 16%, mixers 11%, attention 9%) and
+the MTP head's accuracy (81% / 46% at depth 1 / 2) against 14 MB of expert
+reads per verify row per layer. Kernel-side leftovers are each ~1%: attention
+layers at 557 us vs 453 us of reads, the 0.9 ms draft-head logits per step.
 
 ## Kernel plan as written before the work (2026-12-04)
 
