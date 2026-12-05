@@ -226,6 +226,19 @@ A second target, the MoE / gated-delta / hyper-connection Qwen4 with its
 .venv/bin/python -m pytest tests/test_q4_kernels.py -q   # kernels vs fp32 references, no checkpoint needed
 ```
 
+Server (OpenAI API at `/v1`, Ollama API at `/api`, port 8082), `q4_server.py`:
+
+```
+scripts/q4_serve.sh                                      # ~15 s to load; --think, --dense "", --max-context N ...
+opencode -m qwen4-local/qwen4                            # provider "qwen4-local" in ~/.config/opencode/opencode.jsonc
+OLLAMA_HOST=127.0.0.1:8082 ollama run qwen4              # the ollama CLI as a client of this server
+.venv/bin/python tests/smoke_q4_server.py                # against the running server
+```
+
+It keeps two conversations cached (the 30 gated-delta states are snapshotted at
+turn boundaries and at the end of the system prompt), so an agent's long prompt
+is read once (~400 tok/s) and later turns and new sessions only read what is new.
+
 - `q4_kernels.py`: hand-written Metal kernels for passes of up to 6 rows (mixer,
   gated-delta layer, MoE, attention projections), 4/5/6/8-bit weights.
 - `q4_fast.py`: wires them per layer; `install(spec)` switches `Q4Spec.forward`

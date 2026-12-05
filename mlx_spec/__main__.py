@@ -62,8 +62,15 @@ def main(argv=None):
     from .server import add_args as add_serve_args
 
     add_serve_args(sub.add_parser("serve", help="OpenAI-compatible HTTP server (see server.py)"))
+    from .q4_server import add_args as add_q4_args
+
+    add_q4_args(sub.add_parser("serve-q4", help="Qwen4 server, OpenAI + Ollama APIs (see q4_server.py)"))
 
     a = ap.parse_args(argv)
+    if a.cmd == "serve-q4":
+        from .q4_server import serve as serve_q4
+
+        return serve_q4(a)
     if a.cmd == "serve":
         from .server import serve
 

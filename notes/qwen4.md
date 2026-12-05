@@ -239,6 +239,35 @@ the MTP head's accuracy (81% / 46% at depth 1 / 2) against 14 MB of expert
 reads per verify row per layer. Kernel-side leftovers are each ~1%: attention
 layers at 557 us vs 453 us of reads, the 0.9 ms draft-head logits per step.
 
+## Server for opencode / Ollama clients (2026-12-04, night)
+
+`mlx_spec/q4_server.py` (`scripts/q4_serve.sh`, port 8082): `server.py`'s HTTP
+layer (OpenAI chat / completions, SSE, Qwen XML tool calls -> `tool_calls`,
+exact speculative sampling) on a `Q4Engine`, plus Ollama's `/api/*` so the
+`ollama` CLI and Ollama clients can use it (`OLLAMA_HOST=127.0.0.1:8082 ollama
+run qwen4`). opencode: provider `qwen4-local` in `~/.config/opencode/opencode.jsonc`
+(backup `opencode.jsonc.before-qwen4`), `opencode -m qwen4-local/qwen4`.
+
+- Classic MTP loop (k=2, confidence gate, 65536-row draft head), kernels, `all=6`;
+  not the fused one-sync loop, which needs the context under 2048 tokens.
+- Prompt cache: snapshots of the gated-delta states (~65 MB) before the last
+  `<|im_start|>`, at the end of the prompt, at the end of the generation, and a
+  kept one at the first user turn (the end of system prompt + tools). Two slots,
+  because opencode sends a small title request with a different prompt between
+  its agent requests; a reuse of fewer than 32 tokens does not claim a slot.
+- Measured with opencode 1.19.3 (11.2k-token prompt): first read 25 s (442 tok/s),
+  later turns 0.2-0.6 s, a new session 0.2 s (11211 of 11237 tokens cached),
+  generation 48-58 tok/s with tool calls. 37-47 tok/s at 2k-22k tokens of context.
+- Three things had to be fixed for long prompts:
+  - n-gram rows through the memory maps are one page fault at a time once the
+    weights are wired (16384 cold rows: 14 s); `pread` from 16 threads: 0.36 s.
+    Prefill went from 73-100 to ~400 tok/s.
+  - MLX's buffer cache (wired) grew by GBs during long prefills, the machine
+    swapped and requests stalled ~40 s; `mx.set_cache_limit(1 GB)`.
+  - The output head ran on every prefill row (0.23 s per 1024); now the last only.
+- `tests/smoke_q4_server.py` checks chat, streaming, tool calls, the cache cases
+  and the Ollama endpoints against a running server.
+
 ## Kernel plan as written before the work (2026-12-04)
 
 Measured T=1 block times (40 layers, isolated): MoE 12 ms (floor 7.6), attention

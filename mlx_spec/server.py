@@ -64,7 +64,10 @@ from mlx_lm.models.cache import KVCache
 from .drafters import HybridDrafter, NoDrafter
 from .gdn import LinearCache
 from .model import ForwardOutput, SpecModel
-from .mtp import MTPDrafter
+try:
+    from .mtp import MTPDrafter
+except ImportError:  # the 27B's MTP head needs the mlx-lm it was written against (q4_server only needs the HTTP layer)
+    MTPDrafter = None
 
 DEFAULT_MODEL = "mlx-community/Qwen3.8-27B-4bit"
 DEFAULT_DRAFTER = "mtp:k=3:vocab=65536"
@@ -221,6 +224,8 @@ class ContextError(RequestError):
 
 def _mtp_of(drafter):
     """(MTPDrafter, is_plain) if the drafter uses an MTP head, else (None, False)."""
+    if MTPDrafter is None:
+        return None, False
     if isinstance(drafter, MTPDrafter):
         return drafter, True
     if isinstance(drafter, HybridDrafter) and isinstance(drafter.model, MTPDrafter):

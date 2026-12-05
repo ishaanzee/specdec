@@ -134,6 +134,38 @@ class NgramStore:
                 a = o // pg * pg
                 self._mm[path].madvise(mmap.MADV_WILLNEED, a, o + rb - a)
 
+    # A prefill chunk needs thousands of cold rows. Through the memory maps that is
+    # one page fault at a time once the model's 22 GB are wired and the page cache
+    # is under pressure (16384 rows: 14 s in the server, 5.7 s standalone);
+    # ``pread`` from a few threads reads them in parallel (0.25 s).
+    PREAD_MIN = 256
+    PREAD_THREADS = 16
+
+    def _pread(self, shard: np.ndarray, local: np.ndarray, outs):
+        from concurrent.futures import ThreadPoolExecutor
+
+        if getattr(self, "_pool", None) is None:
+            self._pool = ThreadPoolExecutor(self.PREAD_THREADS)
+            self._fds = {}
+            for loc in self._loc:
+                for path, _, _ in loc:
+                    if path not in self._fds:
+                        self._fds[path] = os.open(path, os.O_RDONLY)
+        M = shard.size
+        views = [o.view(np.uint8).reshape(M, -1) for o in outs]
+        sh_l, r_l = shard.tolist(), local.tolist()
+        fds, locs = self._fds, self._loc
+
+        def work(lo):
+            for j in range(lo, min(lo + step, M)):
+                sh, r = sh_l[j], r_l[j]
+                for a in range(3):
+                    path, off, rb = locs[a][sh]
+                    views[a][j] = np.frombuffer(os.pread(fds[path], rb, off + r * rb), np.uint8)
+
+        step = (M + self.PREAD_THREADS - 1) // self.PREAD_THREADS
+        list(self._pool.map(work, range(0, M, step)))
+
     def setup(self, head_dim: int):
         self.dim = head_dim
         self.bits = self.packed * 32 // head_dim
@@ -145,16 +177,18 @@ class NgramStore:
         shard = np.searchsorted(self.starts, g, side="right") - 1
         local = g - self.starts[shard]
         M = g.size
-        if M <= 4096:
-            self.prefetch(shard, local)
         w = np.empty((M, self.packed), np.uint32)
         s = np.empty((M, self.n_groups), self.s[0].dtype)
         b = np.empty((M, self.n_groups), self.b[0].dtype)
-        if M <= 64:
+        if M > self.PREAD_MIN:
+            self._pread(shard, local, (w, s, b))
+        elif M <= 64:
+            self.prefetch(shard, local)
             for j in range(M):
                 sh, r = shard[j], local[j]
                 w[j], s[j], b[j] = self.w[sh][r], self.s[sh][r], self.b[sh][r]
         else:
+            self.prefetch(shard, local)
             order = np.argsort(shard, kind="stable")
             ss = shard[order]
             cuts = np.flatnonzero(np.diff(ss)) + 1
@@ -513,11 +547,13 @@ class Q4Spec:
                 caches.append(Q4Cache(2 if layer.ple is None else 4, eos=self.eos))
         return caches
 
-    def forward(self, tokens: mx.array, cache: List) -> ForwardOutput:
+    def forward(self, tokens: mx.array, cache: List, last_logits_only: bool = False) -> ForwardOutput:
+        """``last_logits_only``: the output head only on the last row (a prefill
+        chunk needs no other; 1024 rows of it cost 0.23 s). ``logits`` then has one row."""
         if getattr(self, "_fast", None) is not None and tokens.size <= q4_fast.MAX_T:
             return q4_fast.fast_forward(self, tokens, cache)
         if getattr(self, "_compiled", None) is not None:
-            return compiled_forward(self, tokens, cache)
+            return compiled_forward(self, tokens, cache, last_logits_only)
         tokens = tokens.astype(mx.uint32)
         ids = tokens.astype(mx.int32)[None]
         h = self.inner.embed_tokens(ids)
@@ -526,7 +562,7 @@ class Q4Spec:
         for layer, c in zip(self.inner.layers, cache):
             h = layer(h, mask=mask, conv_mask=None, cache=c, ids=ids)
         sample = self.inner.hyper_connection_mixer(h)
-        logits = self.lm.lm_head(sample)
+        logits = self.lm.lm_head(sample[:, -1:] if last_logits_only else sample)
         return ForwardOutput(tokens, logits[0], h[0], sample[0])
 
     def prefill(self, tokens: mx.array, cache: List, step: int = 2048) -> ForwardOutput:
@@ -1022,7 +1058,7 @@ def compile_layers(spec: "Q4Spec"):
     spec._head = mx.compile(lambda s: spec.lm.lm_head(s))
 
 
-def compiled_forward(spec: "Q4Spec", tokens: mx.array, cache: List) -> ForwardOutput:
+def compiled_forward(spec: "Q4Spec", tokens: mx.array, cache: List, last_logits_only: bool = False) -> ForwardOutput:
     tokens = tokens.astype(mx.uint32)
     ids = tokens.astype(mx.int32)[None]
     h = spec.inner.embed_tokens(ids)
@@ -1053,5 +1089,5 @@ def compiled_forward(spec: "Q4Spec", tokens: mx.array, cache: List) -> ForwardOu
             x = layer.self_attn(x, mask, c)
             h = post(h, x, inject)
     sample = spec._mixer(h)
-    logits = spec._head(sample)
+    logits = spec._head(sample[:, -1:] if last_logits_only else sample)
     return ForwardOutput(tokens, logits[0], h[0], sample[0])
