@@ -38,6 +38,7 @@ from mlx_lm.models.qwen4_exp import checkpoint as C4
 from mlx_lm.models.qwen4_exp import layers as L4
 from mlx_lm.utils import _get_classes, infer_quant_config, load_config
 
+from . import q4_fast
 from .model import ForwardOutput
 
 NGRAM_KEY = ".ple.ple_embedding.ngram_embedding."
@@ -241,8 +242,11 @@ class Q4Cache(ArraysCache):
         p, self.pend = self.pend, None
         if p is not None and n_keep != p["T"]:
             T = p["T"]
-            n_conv = p["conv_input"].shape[1] - T
-            self[0] = mx.contiguous(p["conv_input"][:, n_keep: n_keep + n_conv, :])
+            conv_input = p.get("conv_input")
+            if conv_input is None:  # q4_fast keeps the old window and the new projections
+                conv_input = mx.concatenate([p["conv_state"], p["qkv"][None]], axis=1)
+            n_conv = conv_input.shape[1] - T
+            self[0] = mx.contiguous(conv_input[:, n_keep: n_keep + n_conv, :])
             if n_keep == 0:
                 self[1] = p["state0"]
             else:
@@ -406,6 +410,8 @@ class Q4Spec:
         return caches
 
     def forward(self, tokens: mx.array, cache: List) -> ForwardOutput:
+        if getattr(self, "_fast", None) is not None and tokens.size <= q4_fast.MAX_T:
+            return q4_fast.fast_forward(self, tokens, cache)
         if getattr(self, "_compiled", None) is not None:
             return compiled_forward(self, tokens, cache)
         tokens = tokens.astype(mx.uint32)

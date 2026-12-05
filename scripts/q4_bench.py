@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 import mlx.core as mx  # noqa: E402
 from transformers import AutoTokenizer  # noqa: E402
 
-from mlx_spec import qwen4  # noqa: E402
+from mlx_spec import q4_fast, qwen4  # noqa: E402
 from mlx_spec.decode import greedy_generate, speculative_generate  # noqa: E402
 
 
@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--think", default="off", choices=["off", "on"])
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--fast", action="store_true", help="hand-written Metal kernels for T <= 6 passes")
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--async-chunk", type=int, default=0)
     ap.add_argument("--out", default=None)
@@ -46,6 +47,10 @@ def main():
     if a.compile:
         qwen4.compile_layers(spec)
         spec.async_chunk = a.async_chunk
+    fast = None
+    if a.fast or any("fast=1" in c for c in a.configs):
+        q4_fast.install(spec)
+        fast = spec._fast
     tok = AutoTokenizer.from_pretrained(a.tok)
     gen = json.load(open(Path(a.model) / "generation_config.json"))
     eos = gen.get("eos_token_id", [])
@@ -64,6 +69,8 @@ def main():
     rows = []
     for cfg in a.configs:
         name, kv = parse_cfg(cfg)
+        # per-config override of --fast: "ar:fast=0", "mtp:k=3:fast=1"
+        spec._fast = fast if int(kv.get("fast", a.fast)) else None
         for p in prompts:
             ids = tok.apply_chat_template([{"role": "user", "content": p["prompt"]}],
                                           add_generation_prompt=True, tokenize=True,
