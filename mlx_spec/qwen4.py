@@ -229,6 +229,11 @@ class Q4Cache(ArraysCache):
     Slots keep mlx-lm's meaning: 0 conv window, 1 recurrent state, 2 PLE conv
     window, 3 n-gram history (``token ^ eos``). After a pass the cache holds
     what ``commit(n_keep)`` needs to rewind into the middle of it.
+
+    After a ``q4_fast`` pass a partial rewind is deferred (``defer``): the next
+    fast pass redoes the kept tokens inside its own kernels instead of paying
+    for a separate replay of every layer's state. Reading slot 0 / 1 or
+    ``state`` any other way materializes it first.
     """
 
     def __init__(self, size: int, eos: int = 0):
@@ -237,21 +242,48 @@ class Q4Cache(ArraysCache):
         self.pend = None
         self.pend_ple = None
         self.pend_hist = None
+        self.defer = None
+
+    def _rewind(self, p: dict, n_keep: int):
+        T = p["T"]
+        conv_input = p.get("conv_input")
+        if conv_input is None:  # q4_fast keeps the old window and the new projections
+            conv_input = mx.concatenate([p["conv_state"], p["qkv"][None]], axis=1)
+        n_conv = conv_input.shape[1] - T
+        self.cache[0] = mx.contiguous(conv_input[:, n_keep: n_keep + n_conv, :])
+        if n_keep == 0:
+            self.cache[1] = p["state0"]
+        else:
+            r = {k: p[k][:, :n_keep] for k in ("q", "k", "v", "g", "beta")}
+            _, self.cache[1] = _recurrence(**r, state=p["state0"])
+
+    def materialize(self):
+        if self.defer is not None:
+            (p, n_keep), self.defer = self.defer, None
+            self._rewind(p, n_keep)
+
+    def __getitem__(self, idx):
+        if self.defer is not None and idx in (0, 1):
+            self.materialize()
+        return self.cache[idx]
+
+    @property
+    def state(self):
+        self.materialize()
+        return self.cache, self.left_padding, self.lengths
+
+    @state.setter
+    def state(self, v):
+        self.defer = None
+        self.cache, self.left_padding, self.lengths = v
 
     def commit(self, n_keep: int):
         p, self.pend = self.pend, None
         if p is not None and n_keep != p["T"]:
-            T = p["T"]
-            conv_input = p.get("conv_input")
-            if conv_input is None:  # q4_fast keeps the old window and the new projections
-                conv_input = mx.concatenate([p["conv_state"], p["qkv"][None]], axis=1)
-            n_conv = conv_input.shape[1] - T
-            self[0] = mx.contiguous(conv_input[:, n_keep: n_keep + n_conv, :])
-            if n_keep == 0:
-                self[1] = p["state0"]
+            if "qkv" in p and n_keep > 0:
+                self.defer = (p, n_keep)
             else:
-                r = {k: p[k][:, :n_keep] for k in ("q", "k", "v", "g", "beta")}
-                _, self[1] = _recurrence(**r, state=p["state0"])
+                self._rewind(p, n_keep)
         full, self.pend_ple = self.pend_ple, None
         hist, self.pend_hist = self.pend_hist, None
         if hist is not None:  # PLE layer: hist = 2 previous tokens + the T new ones

@@ -90,20 +90,32 @@ class _Lin:
         self.hc_a, self.hc_m, self.moe = _HC(layer.attn_hyper_connection), _HC(layer.mlp_hyper_connection), _MoE(layer.mlp)
         self.qkv, self.a, self.b, self.out = _q(g.in_proj_qkv), _q(g.in_proj_a), _q(g.in_proj_b), _q(g.out_proj)
         self.fn = mx.compile(self._fn)
+        self.fn_replay = mx.compile(self._fn_replay)
 
     def _fn(self, h, conv_state, state0):
         """h [T, hc * d]; conv_state [1, ks - 1, conv_dim]; state0 [1, n_v, dv, dk] f32."""
+        return self._run(h, conv_state, state0, None, None)
+
+    def _fn_replay(self, h, conv_state, state0, pqkv, pk, pv, pg, pbeta, nk):
+        """As ``_fn`` after a deferred rollback: ``conv_state`` / ``state0`` are those
+        in front of the previous pass, ``p*`` its projections and recurrence inputs,
+        ``nk`` (uint32 [1]) the number of its tokens that were kept. Also returns the
+        conv window and state in front of this pass."""
+        return self._run(h, conv_state, state0, (pqkv, nk), (pk, pv, pg, pbeta, nk))
+
+    def _run(self, h, conv_state, state0, rep_in, rep_rec):
         g = self.g
         x, aux = self.hc_a(h)
         z = g.in_proj_z(x[None])
-        q, k, v, gg, beta, conv_new, qkv = K.gdn_in(
+        q, k, v, gg, beta, conv_new, qkv, *mid = K.gdn_in(
             x, self.qkv, self.a, self.b, conv_state.reshape(-1, g.conv_dim), g.conv1d.weight, g.A_log, g.dt_bias,
-            n_k=g.n_k, n_v=g.n_v, dk=g.dk)
-        u, state = K.gdn_rec(q, k, v, gg, beta, state0, z, g.norm.weight, eps=g.norm.eps, act=g.norm.activation)
+            n_k=g.n_k, n_v=g.n_v, dk=g.dk, replay=rep_in)
+        u, state, *smid = K.gdn_rec(q, k, v, gg, beta, state0, z, g.norm.weight, eps=g.norm.eps,
+                                    act=g.norm.activation, replay=rep_rec)
         h = K.gdn_out(u, self.out, h, aux)
         x, aux = self.hc_m(h)
         h = self.moe(x, h, aux)
-        return h, conv_new, state, q, k, v, gg, beta, qkv
+        return (h, conv_new, state, q, k, v, gg, beta, qkv, *mid, *smid)
 
 
 class _Att:
@@ -138,6 +150,7 @@ def install(spec) -> None:
     spec._fast_mixer = mx.compile(lambda h: mixer(h)[0])
     spec._fast_head = mx.compile(lambda s: spec.lm.lm_head(s))
     spec._fast = fast
+    spec.async_chunk = 4
 
 
 def fast_forward(spec, tokens: mx.array, cache: List) -> ForwardOutput:
@@ -149,14 +162,27 @@ def fast_forward(spec, tokens: mx.array, cache: List) -> ForwardOutput:
     h = spec.inner.embed_tokens(ids)
     mask = create_attention_mask(h, cache=cache[spec.fa_idx][0])
     h = mx.tile(h, (1, 1, spec.hc)).reshape(T, -1)
-    for layer, c, f in zip(spec.inner.layers, cache, spec._fast):
+    chunk = getattr(spec, "async_chunk", 0)
+    nk = None
+    for i, (layer, c, f) in enumerate(zip(spec.inner.layers, cache, spec._fast)):
+        if chunk and i and i % chunk == 0:
+            mx.async_eval(h)  # the GPU starts on these layers while Python builds the rest
         if layer.ple is not None:
             h = (h[None] + layer.ple(h[None], ids, c, mask=None)).reshape(T, -1)
         if isinstance(f, _Lin):
             g = f.g
-            conv_state = c[0] if c[0] is not None else mx.zeros((1, g.conv_kernel_size - 1, g.conv_dim), h.dtype)
-            state0 = c[1] if c[1] is not None else mx.zeros((1, g.n_v, g.dv, g.dk), mx.float32)
-            h, conv_new, state, q, k, v, gg, beta, qkv = f.fn(h, conv_state, state0)
+            defer = getattr(c, "defer", None)
+            if defer is not None:
+                # rollback of the previous pass, folded into this one
+                (p, n_keep), c.defer = defer, None
+                if nk is None or nk[0] != n_keep:
+                    nk = (n_keep, mx.array([n_keep], mx.uint32))
+                h, conv_new, state, q, k, v, gg, beta, qkv, conv_state, state0 = f.fn_replay(
+                    h, p["conv_state"], p["state0"], p["qkv"], p["k"], p["v"], p["g"], p["beta"], nk[1])
+            else:
+                conv_state = c[0] if c[0] is not None else mx.zeros((1, g.conv_kernel_size - 1, g.conv_dim), h.dtype)
+                state0 = c[1] if c[1] is not None else mx.zeros((1, g.n_v, g.dv, g.dk), mx.float32)
+                h, conv_new, state, q, k, v, gg, beta, qkv = f.fn(h, conv_state, state0)
             c[0] = conv_new
             c[1] = state
             if isinstance(c, Q4Cache):

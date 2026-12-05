@@ -930,8 +930,23 @@ def hc_mix2(h: mx.array, wt: mx.array, down, up, *, n_rows: int, lowrank: int = 
     return mixed, aux
 
 
-def _gdn_in_source(eps_norm: float, inv_scale: float) -> str:
+def _gdn_in_source(eps_norm: float, inv_scale: float, replay: bool) -> str:
+    # CS(row): row of the conv window in front of this pass's tokens. With a
+    # deferred rollback that is rows nk.. of [conv_state; pqkv], the window and
+    # projections of the previous pass, of which nk tokens were kept.
+    if replay:
+        cs = ("(nkv + (ROW) < KS - 1 ? conv_state[min(nkv + (ROW), KS - 2) * CD + ch]"
+              " : pqkv[max(nkv + (ROW) - (KS - 1), 0) * CD + ch])")
+        mid = """
+#pragma unroll
+            for (int j = 0; j < KS - 1; j++) conv_mid[j * CD + ch] = CS(j);"""
+    else:
+        cs, mid = "conv_state[(ROW) * CD + ch]", ""
+    cs = cs.replace("(ROW)", "(row_)")
     return f"""
+#define CS(row_) {cs}
+    {"const int nkv = int(nk[0]);" if replay else ""}
+
     constexpr float EPSN = {eps_norm!r}f;
     constexpr float INV = {inv_scale!r}f;
     constexpr int V = 8;
@@ -1035,7 +1050,7 @@ def _gdn_in_source(eps_norm: float, inv_scale: float) -> str:
 #pragma unroll
             for (int j = 0; j < KS; j++) {{
                 const int row = t + j;    // row of [conv_state (KS - 1 rows); qkv (NT rows)]
-                float val = row < KS - 1 ? float(conv_state[row * CD + ch]) : pv[row - (KS - 1)][r];
+                float val = row < KS - 1 ? float(CS(row)) : pv[row - (KS - 1)][r];
                 acc = fma(float(convw[ch * KS + j]), val, acc);
             }}
             sv[t][r] = q4_silu(acc);
@@ -1051,9 +1066,8 @@ def _gdn_in_source(eps_norm: float, inv_scale: float) -> str:
 #pragma unroll
             for (int j = 0; j < KS - 1; j++) {{
                 const int row = NT + j;
-                conv_new[j * CD + ch] = row < KS - 1 ? conv_state[row * CD + ch]
-                                                     : static_cast<T>(pv[row - (KS - 1)][r]);
-            }}
+                conv_new[j * CD + ch] = row < KS - 1 ? CS(row) : static_cast<T>(pv[row - (KS - 1)][r]);
+            }}{mid}
         }}
     }}
     if (c < 2 * HK) {{
@@ -1087,7 +1101,7 @@ def _gdn_in_source(eps_norm: float, inv_scale: float) -> str:
 
 
 def gdn_in(x, qkv_w, a_w, b_w, conv_state, convw, A_log, dt_bias, *, n_k: int = 16, n_v: int = 32,
-           dk: int = 128):
+           dk: int = 128, replay=None):
     """The gated-delta layer up to the recurrence, from the mixed input ``x`` [T, d].
 
     One pass computes the qkv projection (8-bit group 64), the conv over time
@@ -1095,6 +1109,11 @@ def gdn_in(x, qkv_w, a_w, b_w, conv_state, convw, A_log, dt_bias, *, n_k: int = 
     b projections. Returns ``q, k, v, g, beta`` as ``gdn_mid`` does, the new
     conv window [1, ks - 1, conv_dim] and the raw projection [T, conv_dim]
     (rollback rebuilds the conv window from it).
+
+    ``replay = (pqkv, nk)`` folds a deferred rollback in: ``conv_state`` is the
+    window in front of the previous pass, ``pqkv`` [Tp, conv_dim] its
+    projections and ``nk`` (uint32 [1]) how many of its tokens were kept. The
+    window in front of this pass is then also returned (last output).
     """
     T, D = x.shape
     CD = qkv_w[0].shape[0]
@@ -1102,22 +1121,59 @@ def gdn_in(x, qkv_w, a_w, b_w, conv_state, convw, A_log, dt_bias, *, n_k: int = 
     assert dk == 128 and n_v == 32 and CD == (2 * n_k + n_v) * dk
     inv = dk ** -0.5
     dt = x.dtype
-    return _kernel("gdn_in", ["x", "w", "scales", "biases", "aw", "as_", "ab_", "bw", "bs", "bb",
-                              "conv_state", "convw", "A_log", "dt_bias"],
-                   ["q", "k", "v", "g", "beta", "conv_new", "qkv"], _gdn_in_source(1e-6 * inv * inv, inv))(
-        inputs=[x, *qkv_w, *a_w, *b_w, conv_state, convw, A_log, dt_bias],
-        template=[("T", dt), ("NT", T), ("D", D), ("CD", CD), ("KS", ks), ("HK", n_k), ("HV", n_v)],
-        grid=(32, 32 * (CD // 128 + 1), 1), threadgroup=(32, 32, 1),
-        output_shapes=[(1, T, n_k, dk), (1, T, n_k, dk), (1, T, n_v, dk), (1, T, n_v), (1, T, n_v),
-                       (1, ks - 1, CD), (T, CD)],
-        output_dtypes=[dt, dt, dt, mx.float32, dt, dt, dt])
+    ins = [x, *qkv_w, *a_w, *b_w, conv_state, convw, A_log, dt_bias]
+    names = ["x", "w", "scales", "biases", "aw", "as_", "ab_", "bw", "bs", "bb", "conv_state", "convw", "A_log", "dt_bias"]
+    outs = ["q", "k", "v", "g", "beta", "conv_new", "qkv"]
+    shapes = [(1, T, n_k, dk), (1, T, n_k, dk), (1, T, n_v, dk), (1, T, n_v), (1, T, n_v), (1, ks - 1, CD), (T, CD)]
+    dtypes = [dt, dt, dt, mx.float32, dt, dt, dt]
+    tmpl = [("T", dt), ("NT", T), ("D", D), ("CD", CD), ("KS", ks), ("HK", n_k), ("HV", n_v)]
+    if replay is not None:
+        ins += list(replay)
+        names += ["pqkv", "nk"]
+        outs.append("conv_mid")
+        shapes.append((1, ks - 1, CD))
+        dtypes.append(dt)
+    return _kernel("gdn_in" + ("_r" if replay is not None else ""), names, outs,
+                   _gdn_in_source(1e-6 * inv * inv, inv, replay is not None))(
+        inputs=ins, template=tmpl, grid=(32, 32 * (CD // 128 + 1), 1), threadgroup=(32, 32, 1),
+        output_shapes=shapes, output_dtypes=dtypes)
 
 
-def _gdn_rec_source(eps: float, act: str) -> str:
+def _gdn_rec_source(eps: float, act: str, replay: bool) -> str:
     # State update: the layout and arithmetic of mlx-lm's packed gated-delta
     # kernel (mlx_lm/kernels/gated_delta.py, 8 value rows per simdgroup, 4 lanes
     # per row), so a rollback replay with that kernel gives the same state.
     gate = "q4_sigmoid(zv)" if act == "sigmoid" else "q4_silu(zv)"
+    # Deferred rollback: first redo the state update of the nk kept tokens of
+    # the previous pass (same arithmetic, no output), and store that state.
+    rep = """
+    {
+        auto pk_ = pk + hk_idx * Dk + lane_in_row * values_per_lane;
+        const int nkv = int(nk[0]);
+        for (int t = 0; t < nkv; ++t) {
+            float gt = pg[t * Hv + hv_idx];
+            float pp[partials_per_lane];
+            for (int pb = 0; pb < partials_per_lane; ++pb) {
+                float acc = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    int e = pb * 4 + i;
+                    state[e] = state[e] * gt;
+                    acc += state[e] * static_cast<float>(pk_[e]);
+                }
+                pp[pb] = acc;
+            }
+            float kv_mem = ((pp[0] + pp[1]) + (pp[2] + pp[3])) + ((pp[4] + pp[5]) + (pp[6] + pp[7]));
+            kv_mem += simd_shuffle_xor(kv_mem, 1);
+            kv_mem += simd_shuffle_xor(kv_mem, 2);
+            auto delta = (static_cast<float>(pv[(t * Hv + hv_idx) * Dv + dv_idx]) - kv_mem)
+                * static_cast<float>(pbeta[t * Hv + hv_idx]);
+            for (int i = 0; i < values_per_lane; ++i) state[i] = state[i] + static_cast<float>(pk_[i]) * delta;
+            pk_ += Hk * Dk;
+        }
+        auto m_state = state_mid + (hv_idx * Dv + dv_idx) * Dk + lane_in_row * values_per_lane;
+        for (int i = 0; i < values_per_lane; ++i) m_state[i] = state[i];
+    }
+""" if replay else ""
     return f"""
     constexpr float EPS = {eps!r}f;
     constexpr int lanes_per_row = 4;
@@ -1143,6 +1199,7 @@ def _gdn_rec_source(eps: float, act: str) -> str:
     float state[values_per_lane];
     for (int i = 0; i < values_per_lane; ++i) state[i] = i_state[i];
 
+{rep}
     threadgroup float part[NT][NSGH];
     const float nwv = float(nw[dv_idx]);
     for (int t = 0; t < NT; ++t) {{
@@ -1198,19 +1255,31 @@ def _gdn_rec_source(eps: float, act: str) -> str:
 """
 
 
-def gdn_rec(q, k, v, g, beta, state, z, nw, *, eps: float = 1e-6, act: str = "sigmoid"):
+def gdn_rec(q, k, v, g, beta, state, z, nw, *, eps: float = 1e-6, act: str = "sigmoid", replay=None):
     """Gated-delta recurrence + ``RMSNormGated``: returns ``u`` [1, T, Hv * Dv]
-    (the input of ``out_proj``) and the new state. ``state`` [1, Hv, Dv, Dk] f32."""
+    (the input of ``out_proj``) and the new state. ``state`` [1, Hv, Dv, Dk] f32.
+
+    ``replay = (pk, pv, pg, pbeta, nk)``: ``state`` is the state in front of the
+    previous pass; its first ``nk`` tokens are replayed first, and the state
+    after them is returned as a third output.
+    """
     _, T, Hk, Dk = k.shape
     Hv, Dv = v.shape[2:]
     assert Dk == 128 and Dv % 8 == 0 and g.dtype == mx.float32 and state.dtype == mx.float32
-    u, state_out = _kernel("gdn_rec", ["q", "k", "v", "g", "beta", "state_in", "z", "nw"], ["u", "state_out"],
-                           _gdn_rec_source(eps, act))(
-        inputs=[q, k, v, g, beta, state, z, nw],
-        template=[("T", q.dtype), ("NT", T), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv)],
-        grid=(32, (Dv // 8) * Hv, 1), threadgroup=(32, Dv // 8, 1),
-        output_shapes=[(1, T, Hv * Dv), state.shape], output_dtypes=[q.dtype, mx.float32])
-    return u, state_out
+    ins = [q, k, v, g, beta, state, z, nw]
+    names = ["q", "k", "v", "g", "beta", "state_in", "z", "nw"]
+    outs, shapes, dtypes = ["u", "state_out"], [(1, T, Hv * Dv), state.shape], [q.dtype, mx.float32]
+    tmpl = [("T", q.dtype), ("NT", T), ("Dk", Dk), ("Dv", Dv), ("Hk", Hk), ("Hv", Hv)]
+    if replay is not None:
+        ins += list(replay)
+        names += ["pk", "pv", "pg", "pbeta", "nk"]
+        outs.append("state_mid")
+        shapes.append(state.shape)
+        dtypes.append(mx.float32)
+    return _kernel("gdn_rec" + ("_r" if replay is not None else ""), names, outs,
+                   _gdn_rec_source(eps, act, replay is not None))(
+        inputs=ins, template=tmpl, grid=(32, (Dv // 8) * Hv, 1), threadgroup=(32, Dv // 8, 1),
+        output_shapes=shapes, output_dtypes=dtypes)
 
 
 _GDN_OUT = _IDS + """
