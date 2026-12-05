@@ -3,6 +3,10 @@
 
   .venv/bin/python scripts/q4_chat.py                 # thinking off, greedy
   .venv/bin/python scripts/q4_chat.py --think --temp 0.7
+  .venv/bin/python scripts/q4_chat.py --lookup        # + prompt lookup (code edits, summaries)
+
+Decoding: hand-written Metal kernels (mlx_spec/q4_fast.py), up to 2 MTP drafts
+per round, the second only when the head is confident (--conf).
 
 Commands: /reset clears the conversation, /quit exits.
 Each turn re-prefills the whole conversation (no cross-turn cache yet).
@@ -18,12 +22,15 @@ sys.path.insert(0, str(ROOT))
 import mlx.core as mx  # noqa: E402
 from transformers import AutoTokenizer  # noqa: E402
 
-from mlx_spec import qwen4  # noqa: E402
+from mlx_spec import q4_fast, qwen4  # noqa: E402
 from mlx_spec.decode import speculative_generate  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default=str(ROOT / "models/qwen4-unc-oq4e"))
-ap.add_argument("--k", type=int, default=3)
+ap.add_argument("--k", type=int, default=2)
+ap.add_argument("--conf", type=float, default=0.35, help="keep drafting while the head's cumulative top-1 prob >= this")
+ap.add_argument("--lookup", action="store_true", help="prompt-lookup drafts (up to 5 tokens) when they pay off")
+ap.add_argument("--no-fast", action="store_true", help="stock MLX ops instead of the hand-written kernels")
 ap.add_argument("--vocab", type=int, default=32768)
 ap.add_argument("--max-tokens", type=int, default=2048)
 ap.add_argument("--temp", type=float, default=0.0)
@@ -36,6 +43,9 @@ model, config, store, raw = qwen4.load(a.model)
 spec = qwen4.Q4Spec(model)
 qwen4.compile_layers(spec)
 head = qwen4.load_mtp_head(spec, raw)
+if not a.no_fast:
+    q4_fast.install(spec)
+    head.install_fast()
 vocab = mx.arange(a.vocab, dtype=mx.uint32) if a.vocab else None
 tok = AutoTokenizer.from_pretrained(ROOT / "models/qwen4-tok")
 gen = json.load(open(Path(a.model) / "generation_config.json"))
@@ -62,8 +72,12 @@ while True:
     ids = tok.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True,
                                   enable_thinking=a.think)
     ids = list(ids["input_ids"] if hasattr(ids, "input_ids") else ids)
-    d = qwen4.Q4MTPDrafter(spec, head, vocab=vocab)
-    r = speculative_generate(spec, d, ids, a.k, a.max_tokens, eos, temperature=a.temp)
+    # confidence gating compares greedy drafts; with sampling keep a fixed draft length
+    d = qwen4.Q4MTPDrafter(spec, head, vocab=vocab, conf=a.conf if a.temp == 0 else 0.0)
+    k = a.k
+    if a.lookup:
+        d, k = qwen4.Q4LookupMTP(d, k_mtp=a.k), 5
+    r = speculative_generate(spec, d, ids, k, a.max_tokens, eos, temperature=a.temp)
     toks = [t for t in r.tokens if t not in eos]
     text = tok.decode(toks)
     print(f"\nqwen> {text}\n")

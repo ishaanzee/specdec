@@ -38,13 +38,102 @@ gaze.py was running (costs ~20-25%; with it stopped: ar 27.4, mtp k=2 44.9 on co
 | mtp k=2 vocab 32768 | 43.1 | 32.2 (prose) - 51.2 (code_edit) |
 | mtp k=3 vocab 32768 | 44.6 | 33.4 (prose) - 50.9 |
 
-Run: `.venv/bin/python scripts/q4_chat.py` (k=3, vocab 32768), bench:
-`.venv/bin/python scripts/q4_bench.py --compile --configs ar mtp:k=3:vocab=32768 --prompts all`.
+Run: `.venv/bin/python scripts/q4_chat.py` (kernels, k=2 gated, vocab 32768), bench:
+`.venv/bin/python scripts/q4_bench.py --compile --settle 45 --repeat 3 --configs ar:fast=1 mtp:k=2:conf=0.35:vocab=32768:fast=1 --prompts all`.
 Speculative output is the same model but not token-identical to plain decode:
 verify batches (T=3/4) round differently in bf16 than T=1, so greedy paths
 diverge after some tokens (same as any batched verify on this MoE).
 
-## Next: hand-written Metal kernels (plan, 2026-12-04)
+## Hand-written Metal kernels (2026-12-04)
+
+Code: `mlx_spec/q4_kernels.py` (kernels), `mlx_spec/q4_fast.py` (per-layer wiring,
+`install(spec)`), `tests/test_q4_kernels.py` (17 tests, random weights, no checkpoint).
+Used for passes of T <= 6 rows (decode, verify, draft head); prefill keeps the stock path.
+
+### What was measured first (12 real layers, M3 Pro, 18 GPU cores)
+
+- Raw read ceiling ~130 GB/s (a kernel that only sums words), not the ~92 GB/s
+  assumed before. MLX's own qmv reaches 115-127 GB/s on the big matrices.
+- One `mx.eval` costs ~140 us by itself: microbenchmarks of a few ops must subtract it.
+- An independent dispatch costs 2-3 us; a dispatch that depends on the previous
+  one (memory barrier) 3-6 us more. Independent dispatches overlap, so timing
+  N copies of one kernel in one eval understates its cost in a real chain.
+- A stock linear-attention layer took ~700 us for ~540 us of reads at 125 GB/s.
+  The 160-350 us on top (depending on machine load) was: router matmul at 15 GB/s
+  (float32 gemv of a bf16 weight, 53 us for 1 MB), shared expert at 56-75 GB/s,
+  a / b matvecs ~10 us each for 32 rows, and ~60 small dependent ops.
+- A kernel stays memory-bound up to roughly 5-8 lane-operations per weight byte;
+  a matrix with few rows (mixer down, 260 x 8192) needs its K range split over
+  several simdgroups or the GPU is mostly idle.
+
+### Kernels (11 dependent stages per linear layer instead of ~60 ops)
+
+    hc_down -> hc_up -> [gdn_in | in_proj_z] -> gdn_rec -> gdn_out
+            -> hc_down -> hc_up -> moe_in -> moe_route -> moe_expert_in -> moe_out
+
+- All compute in fp32 and round only stored bf16 values, so they are closer to an
+  fp32 reference than the stock bf16 ops (max error ~2e-3 vs ~6e-3 of max). Logits
+  differ from the stock path by the stock model's own batch-shape noise (~1.0-1.5).
+- `gdn_rec` keeps the state arithmetic of mlx-lm's packed kernel bit for bit.
+- Verify rows share experts: 4 consecutive tokens route to 20.8 distinct experts
+  of 32 on real text (k=2: 12.9/16, k=3: 17.1/24). `moe_expert_in_u` reads each
+  distinct expert once (272 -> 215 us per layer at T=4). The down half needs no
+  union kernel: `moe_out` loops over the tokens inside a simdgroup and the repeated
+  rows come from the GPU cache (a union version with the weights held in registers
+  was slower).
+- Rollback folded into the next pass (`replay` variants of `gdn_in` / `gdn_rec`):
+  a partly rejected pass no longer needs a replay pass over all 30 states;
+  bit-identical to the explicit rewind, ~2 ms per rejected round.
+- Tried, slower: applying the residual inject on the fly inside the mixer kernels
+  (a bf16 round trip per element in every simdgroup); `hc_down` with more than 8
+  simdgroups per row group (no change).
+
+### Drafting
+
+- MTP head acceptance by depth (6 prompts, k=5): 81% / 46% / 16% / 4% / 1%.
+  Each extra verify row costs ~5 ms of expert reads, so the old fixed k=3 was too
+  deep. Now k=2 and the second draft only if the head's cumulative top-1
+  probability is >= 0.35 (`Q4MTPDrafter(conf=0.35)`); the probability is calibrated
+  (first draft: 97% accepted at >0.9, ~40% at 0.4-0.6).
+- `Q4LookupMTP`: prompt lookup (copy up to 5 tokens after the last occurrence of
+  the last 3-8 tokens) when its running accepted length is >= 1.9, else MTP.
+  Helps code edits (lookup fires on 47% of positions there, 3.4 of 5 accepted),
+  hurts summaries a little; opt-in (`q4_chat.py --lookup`, bench config `lmtp`).
+
+### Results
+
+200 tokens, greedy, thinking off, 6 prompts, `--compile --settle 45 --repeat 3`
+(best of 3 per prompt; results/qwen4/k2.jsonl; gaze.py and other background load
+still running, so compare within the table).
+
+| config | mean tok/s | range | vs stock |
+|---|---|---|---|
+| plain decode, stock ops | 32.0 | 31.8-32.3 | |
+| plain decode, kernels | 36.5 | 35.5-37.9 | +14% |
+| mtp k=3, stock ops (previous best) | 47.1 | 36.3 (prose) - 58.1 (code_edit) | |
+| mtp k=3, kernels | 51.9 | 38.4 - 60.2 | +10% |
+| mtp k=2 conf 0.35, kernels (default now) | 57.0 | 44.9 (prose) - 65.4 (code_edit) | +21% |
+| lookup + mtp k=2 conf 0.35, kernels | 55.2 | 45.0 - 64.9 | +17% |
+
+Per step, interleaved A/B on the full model (min of 30): T=1 34.0 -> 27.0 ms
+(kernels + async build overlap), T=4 45.5 -> 41.2 ms, T=4 with 2 rows rejected
+49.0 -> 42.9 ms. Outputs diverge from stock plain decode at near-ties, as the stock
+speculative path already did (first difference at 8-200 of 200 tokens, same
+spread for stock mtp).
+
+### Left on the table
+
+- Verify at T=4 is still ~41-47 ms vs ~27 ms at T=1: 5-7 ms per extra row where
+  the distinct-expert reads alone are ~3 ms. The mixers and `gdn_in` grow with T
+  (ALU: one fma per weight per row); an MMA formulation like `qmm_kernel.py`
+  would make them flat in T (~1.3 ms per verify for the mixers).
+- Attention layers still use mlx-lm's attention op (~1 ms of glue per pass).
+- The n-gram lookup (1.3 ms at T=4, CPU + SSD) runs while the GPU has nothing to do.
+- Benchmarks on this machine swing 20% with background load (Spotlight, Chrome,
+  other agents) and for ~30 s after the 22 GB load while macOS swaps other apps
+  out: use `q4_bench.py --settle 45 --repeat 3`.
+
+## Kernel plan as written before the work (2026-12-04)
 
 Measured T=1 block times (40 layers, isolated): MoE 12 ms (floor 7.6), attention
 6.1 (3.3), hc mixers 5.6 (3.9), GDN 12.5 (11.7), lm_head 5.0 (4.5). Verify at
