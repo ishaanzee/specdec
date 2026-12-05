@@ -121,7 +121,7 @@ Per step, interleaved A/B on the full model (min of 30): T=1 34.0 -> 27.0 ms
 speculative path already did (first difference at 8-200 of 200 tokens, same
 spread for stock mtp).
 
-### Left on the table
+### Left on the table (after round 1)
 
 - Verify at T=4 is still ~41-47 ms vs ~27 ms at T=1: 5-7 ms per extra row where
   the distinct-expert reads alone are ~3 ms. The mixers and `gdn_in` grow with T
@@ -132,6 +132,95 @@ spread for stock mtp).
 - Benchmarks on this machine swing 20% with background load (Spotlight, Chrome,
   other agents) and for ~30 s after the 22 GB load while macOS swaps other apps
   out: use `q4_bench.py --settle 45 --repeat 3`.
+
+## Round 2: fewer bytes, fused attention, one sync per round (2026-12-04, evening)
+
+### Where a pass stood after the kernels
+
+- Per kernel, cost grows very little with verify rows (hc_down +1 us per extra
+  row, gdn_in +5, gdn_out +2, moe_in +4; `scratchpad t_ser2`): the marginal cost of
+  a verify row is the expert reads, ~122 us per row per layer when rows share no
+  experts, i.e. ~5 ms per row, 6.6-7.3 ms in real rounds on a busy machine. With
+  k <= 2 rows share little (12.9 distinct experts of 16), so this is inherent.
+- A linear layer chain ran at 547 us against 538 us of reads at 125 GB/s: at the
+  memory floor. What was left was bytes.
+
+### Requantizing the dense matrices (`qwen4.requantize`, `--dense`)
+
+The checkpoint gives 8 bits to everything outside the experts. That is 2 GB of
+a 33 GB file but 1.87 of the 2.85 GB read per token (gated-delta projections
+1.07, mixers 0.36, attention 0.30, shared expert 0.13). Requantized in memory
+from the 8-bit values at load (a few seconds); kernels read 4/5/6/8-bit, group
+32/64/128 (`q4_unpack8`).
+
+Quality, 9690 tokens of prose + code, against the original evaluated in one
+256-token pass (paired dNLL, +- 1 standard error):
+
+| variant | bytes/token | dNLL | top-1 agreement | KL |
+|---|---|---|---|---|
+| same weights, 64-token passes (numerical noise of the bf16 model) | | -0.35% +- 0.24% | 93.8% | 0.017 |
+| gdn=6, att=6, shared=6 | -351 MB | -0.43% +- 0.31% | 92.4% | 0.030 |
+| all=6 (default in q4_chat) | -436 MB | +0.01% +- 0.35% | 91.5% | 0.038 |
+| gdn=5, att=5, shared=6 | -512 MB | +0.40% +- 0.38% | 90.4% | 0.042 |
+| gdn=5, att=5, hc=6, shared=6 | -598 MB | +0.69% +- 0.40% | 90.4% | 0.046 |
+| gdn=5, att=4, hc=6, shared=6 | -633 MB | -0.03% +- 0.47% | 88.4% | 0.068 |
+
+Single groups on 4080 tokens: the mixers are the sensitive ones (hc 4-bit g64
++39.5% ppl, 4-bit g32 +6.5%, 5-bit +1.9%); gdn / att / shared at 4-bit g32 are
+within +1%; lm_head 5-bit +0.6% (KL 0.007), everything at 5-bit +2.5%, at 4-bit
+g32 +11%. The model disagrees with itself on 6% of top-1 tokens between batch
+shapes, so "all=6" is a perturbation about twice that noise with no measurable
+perplexity change. Speed per linear layer: 547 -> 486 us (6-bit), 461 us (5-bit).
+The first 5/6-bit unpack used 64-bit shifts and lost most of the gain; the
+32-bit version is what `q4_unpack8` has now.
+
+### Fused attention (`att_in`, `att_out`)
+
+q/k/v/indexer-key projections + q/k RMS norm + RoPE in one dispatch, gate *
+o_proj + inject in another, MLX's SDPA and caches in between (falls back to the
+stock op past the indexer's 2048-token budget). An attention layer went 586 ->
+557 us at T=1 (453 us of reads). The first version held 8 rows per simdgroup
+for all tokens and was slower than MLX's own projection (81 vs 112 GB/s); two
+passes of 4 rows fixed it. The position input is an array, which the fused
+loop below needs.
+
+### One sync per round (`Q4FusedMTP`, `fused_generate`)
+
+Accept/reject and the next round's drafts are computed on the GPU in the same
+graph as the verify pass: the head runs over all T rows with the target's own
+tokens, row n (an array) gives the first draft, the chained step takes its
+position and visible context from n. Token-identical to the classic loop on
+4 prompts x 160 tokens, +1.5% tok/s. Greedy only; needs the context under
+the head's 2048-token fused-attention budget (q4_chat falls back otherwise).
+
+Lookup on top of it (`lookup=True`: when the continuation of the last 3-8
+tokens starts with the head's first draft, send up to 5 copied tokens, depth
+chosen from tracked acceptance and the ~22% cost of a row): 51.3 -> 51.1 tok/s
+on the bench prompts, so off by default; it only pays on long copied spans.
+
+### Results
+
+200 tokens, greedy, thinking off, 6 prompts, `--compile --settle 45 --repeat 3`
+(best of 3; results/qwen4/k3_*.jsonl). Spotlight was indexing at 100% CPU
+throughout, so everything is ~15% below the round-1 table (there: plain kernels
+36.5, mtp k=2 gated 57.0); compare within this table.
+
+| dense matrices | config | mean tok/s | range |
+|---|---|---|---|
+| 8-bit (checkpoint) | plain decode, stock ops | 26.7 | 26.5-26.8 |
+| 8-bit | plain decode, kernels | 31.4 | 31.1-31.5 |
+| 8-bit | mtp k=2 conf 0.35, classic loop (round-1 default) | 48.0 | 38.6-53.7 |
+| 8-bit | mtp k=2 conf 0.35, fused loop | 48.6 | 39.3-54.2 |
+| 6-bit (`all=6`) | plain decode, kernels | 35.0 | 34.8-35.1 |
+| 6-bit (`all=6`) | fused loop (default now) | 51.1 | 39.6 (prose) - 59.4 (code_edit) |
+| `gdn=5,att=5,hc=6,shared=6` | plain decode, kernels | 36.9 | 36.7-37.0 |
+| `gdn=5,att=5,hc=6,shared=6` | fused loop | 52.4 | 41.7-61.2 |
+
+Real rounds of the fused loop at `all=6`: 31.6 ms with no draft, 38.9 with one,
+46.2 with two: 7.3 ms per verify row on this machine state against a ~29 ms
+pass. Draft vocabulary: 7.3% of generated tokens have ids >= 32768 and could
+never be drafted; 65536 rows leaves 2.0% (50.4 -> 51.4 tok/s, default now),
+98304 costs more than it gains.
 
 ## Kernel plan as written before the work (2026-12-04)
 

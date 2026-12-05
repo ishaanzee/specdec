@@ -317,3 +317,32 @@ def test_attention(T, fmt):
     o = xo @ o_f.T
     ref = (h.astype(mx.float32).reshape(T, HC, D) + o[:, None] * aux[:, LR:LR + HC][..., None]).reshape(T, -1)
     assert rel(hn, ref) < BF_TOL
+
+
+# ------------------------------------------------------------ requantization
+def test_parse_dense():
+    from mlx_spec import qwen4
+
+    assert qwen4.parse_dense("") == {}
+    assert qwen4.parse_dense("all=6") == {g: (6, 64) for g in ("gdn", "hc", "att", "shared")}
+    assert qwen4.parse_dense("gdn=5,hc=6:32,head=5") == {"gdn": (5, 64), "hc": (6, 32), "head": (5, 64)}
+    with pytest.raises(ValueError):
+        qwen4.parse_dense("experts=3")
+
+
+@pytest.mark.parametrize("fmt", [(6, 64), (5, 64), (4, 32)])
+def test_requantized_weight_matches_stock_matmul(fmt):
+    """A matrix requantized the way ``qwen4.requantize`` does it: the kernel's
+    read of it agrees with ``mx.quantized_matmul`` on the same packed weights."""
+    bits, group = fmt
+    (q8, s8, b8, _, _), _ = qlin(D, HV * DK, 8, 64)
+    w = mx.dequantize(q8, s8.astype(mx.float32), b8.astype(mx.float32), group_size=64, bits=8)
+    q, s, b = mx.quantize(w, group, bits)
+    qw = K.QW(q, s.astype(BF), b.astype(BF), bits, group)
+    T = 2
+    u = bf(mx.random.normal((1, T, HV * DK)))
+    h = bf(mx.zeros((T, HC * D)))
+    aux = mx.ones((T, 264))
+    hn = K.gdn_out(u, qw, h, aux)                       # h = 0, inject = 1: every stream holds W u
+    ref = mx.quantized_matmul(u.astype(mx.float32)[0], q, s, b, transpose=True, group_size=group, bits=bits)
+    assert rel(hn.reshape(T, HC, D)[:, 0], ref) < BF_TOL

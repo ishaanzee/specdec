@@ -111,7 +111,7 @@ def main():
                 vocab = mx.arange(int(kv["vocab"]), dtype=mx.uint32) if "vocab" in kv else None
                 d = qwen4.Q4FusedMTP(spec, head, vocab=vocab)
                 r = qwen4.fused_generate(spec, d, ids, int(kv.get("k", 2)), a.max_tokens, eos,
-                                         conf=float(kv.get("conf", 0.35)))
+                                         conf=float(kv.get("conf", 0.35)), lookup=bool(int(kv.get("lookup", 0))))
             elif name in ("mtp", "lmtp"):  # lmtp: prompt lookup + MTP (Q4LookupMTP)
                 if head is None:
                     head = qwen4.load_mtp_head(spec, raw_mtp)

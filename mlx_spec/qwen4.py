@@ -814,12 +814,21 @@ class Q4FusedMTP:
 
 
 def fused_generate(spec: Q4Spec, drafter: Q4FusedMTP, prompt: List[int], k: int = 2, max_tokens: int = 256,
-                   eos=(), conf: float = 0.35, round_log: Optional[list] = None):
+                   eos=(), conf: float = 0.35, round_log: Optional[list] = None, lookup: bool = False,
+                   row_cost: float = 0.22):
     """Greedy speculative decoding with one sync per round (see ``Q4FusedMTP``).
     Same acceptance rule and output as ``decode.speculative_generate`` with a
     ``Q4MTPDrafter(conf=conf)``: up to ``k`` drafts, the i-th (i > 0) only while
     the cumulative draft confidence is >= ``conf``. ``round_log`` collects
-    (drafts sent, drafts accepted, seconds) per round."""
+    (drafts sent, drafts accepted, seconds) per round.
+
+    ``lookup=True`` adds prompt lookup on top: when the tokens that followed the
+    last occurrence of the current 3-8 token suffix start with the head's own
+    first draft, up to 5 of them are sent instead, as deep as pays off. A verify
+    row costs ``row_cost`` of a pass (expert reads), and the acceptance of
+    lookup drafts by depth is tracked while generating, so text that copies
+    from its context (edits, summaries) gets long accepted runs and other text
+    keeps the MTP drafts."""
     import time
 
     from .decode import GenResult, _finish
@@ -834,19 +843,40 @@ def fused_generate(spec: Q4Spec, drafter: Q4FusedMTP, prompt: List[int], k: int 
     res = GenResult([last], len(prompt), t1 - t0, 0.0)
     done = last in eos or max_tokens <= 1
 
+    from .drafters import NgramDrafter
+
+    ng = NgramDrafter(n_max=8, n_min=3)
+    q_lk = [0.9, 0.75, 0.75, 0.75, 0.75]  # P(lookup draft i accepted | the ones before were), running estimate
+    res.lookup_rounds = 0
+
     def pick(d, cum, room):
+        """The next round's drafts and whether they are lookup drafts."""
         d, cum = d.tolist(), cum.tolist()
         keep = 1
         while keep < len(d) and cum[keep] >= conf:
             keep += 1
-        return d[: max(0, min(keep, room))]
+        mtp = d[: max(0, min(keep, room))]
+        if not lookup or not mtp:
+            return mtp, False
+        cont = ng.lookup(np.array(prompt + res.tokens, dtype=np.uint32), min(room, q4_fast.MAX_T - 1)).tolist()
+        if len(cont) < 2 or cont[0] != mtp[0]:
+            return mtp, False
+        # expected tokens per unit of time of each plan
+        best_j, best_v = 0, (1.0 + sum(cum[: len(mtp)])) / (1.0 + row_cost * len(mtp))
+        e = p = 1.0
+        for j in range(1, len(cont) + 1):
+            p *= q_lk[j - 1]
+            e += p
+            if e / (1.0 + row_cost * j) > best_v:
+                best_j, best_v = j, e / (1.0 + row_cost * j)
+        return (cont[:best_j], True) if best_j else (mtp, False)
 
     if not done:
         # drafts after the prompt: the head's row for (last hidden, first token), n = 0
         d, cum = drafter.attach(pre.hidden[-1:], mx.array([last], mx.uint32), mx.array(0), k)
         mx.eval(d, cum)
         drafter.finish(0)
-        drafts = pick(d, cum, max_tokens - 2)
+        drafts, from_lookup = pick(d, cum, max_tokens - 2)
     while not done:
         tic = time.perf_counter()
         nd = len(drafts)
@@ -869,9 +899,13 @@ def fused_generate(spec: Q4Spec, drafter: Q4FusedMTP, prompt: List[int], k: int 
         if nd:
             res.accept_hist += [0] * (n + 1 - len(res.accept_hist))
             res.accept_hist[n] += 1
+        if nd and from_lookup:
+            res.lookup_rounds += 1
+            for i in range(min(n + 1, nd)):
+                q_lk[i] = 0.8 * q_lk[i] + 0.2 * (1.0 if i < n else 0.0)
         res.tokens, done = _finish(res.tokens + drafts[:n] + [nxt], eos, max_tokens)
         last = nxt
-        drafts = pick(d, cum, max_tokens - len(res.tokens) - 1)
+        drafts, from_lookup = pick(d, cum, max_tokens - len(res.tokens) - 1)
         if round_log is not None:
             round_log.append((nd, n, time.perf_counter() - tic))
     res.gen_s = time.perf_counter() - t1
