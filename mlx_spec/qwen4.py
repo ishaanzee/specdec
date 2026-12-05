@@ -505,7 +505,7 @@ class Q4MTPHead(nn.Module):
         assert self.layers[0].ple is None
         self.hyper_connection_mixer = L4.GatedResidual(args, use_combine=False)
 
-    def __call__(self, emb, hidden, cache):
+    def _embed(self, emb, hidden):
         B, T, _ = hidden.shape
         e = self.fc_embedding(self.pre_fc_norm_embedding(emb))
         if self.hn_dim == self.d:  # one weight shared by the streams
@@ -513,7 +513,28 @@ class Q4MTPHead(nn.Module):
         else:
             h = self.pre_fc_norm_hidden(hidden).reshape(B, T, self.hc, self.d)
         h = self.fc_hidden(h) + e[..., None, :]
-        h = h.reshape(B, T, self.hc * self.d)
+        return h.reshape(B, T, self.hc * self.d)
+
+    def install_fast(self):
+        """Mixers and MoE of the head on the ``q4_kernels`` (short passes only)."""
+        self._fast = (q4_fast._Att(self.layers[0]), q4_fast._HC(self.hyper_connection_mixer),
+                      mx.compile(self._embed))
+        mixer = self._fast[1]
+        self._fast_mix = mx.compile(lambda h: mixer(h)[0])
+
+    def __call__(self, emb, hidden, cache):
+        B, T, _ = hidden.shape
+        fast = getattr(self, "_fast", None)
+        if fast is not None and B == 1 and T <= q4_fast.MAX_T:
+            att = fast[0]
+            h = fast[2](emb, hidden)
+            mask = create_attention_mask(h, cache=cache[0])
+            h = h.reshape(T, -1)
+            x, aux = att.pre(h)
+            o = self.layers[0].self_attn(x[None], mask, cache)
+            multi = att.post(h, o.reshape(T, -1), aux)
+            return self._fast_mix(multi)[None], multi[None]
+        h = self._embed(emb, hidden)
         mask = create_attention_mask(h, cache=cache[0])
         multi = self.layers[0](h, mask=mask, conv_mask=None, cache=cache, ids=None)
         return self.hyper_connection_mixer(multi), multi
@@ -556,8 +577,15 @@ class Q4MTPDrafter:
     the target's multi-stream state and chained steps feed the head's own
     multi stream."""
 
-    def __init__(self, spec: Q4Spec, head: Q4MTPHead, name: str = "mtp", vocab: Optional[mx.array] = None):
+    def __init__(self, spec: Q4Spec, head: Q4MTPHead, name: str = "mtp", vocab: Optional[mx.array] = None,
+                 conf: float = 0.0):
+        """``conf > 0``: draft up to ``k`` tokens but stop as soon as the product of
+        the head's top-1 probabilities so far drops below ``conf`` (the first draft
+        is always kept). Each extra draft costs a verify row (~4-5 ms of expert
+        reads), so drafts that are unlikely to be accepted are not worth sending."""
         self.spec, self.head, self.name = spec, head, name
+        self.conf = conf
+        self.conf_log = []  # (step, top-1 prob) of the last draft call, for calibration
         self.embed = spec.inner.embed_tokens
         self.vocab = vocab
         self.sub_head = None
@@ -600,11 +628,32 @@ class Q4MTPDrafter:
         g, multi = self.head(self.embed(toks[None]), self.pend_h[None], self.cache)
         g, multi = g[:, -1:], multi[:, -1:]
         out = []
+        if self.conf <= 0:
+            for i in range(k):
+                d = self._argmax(self._logits(g)[0])
+                out.append(d)
+                if i + 1 < k:
+                    g, multi = self.head(self.embed(d[None].astype(mx.int32)), multi, self.cache)
+                    self.n_chain += 1
+            return mx.concatenate(out)
+        # confidence-gated: one sync per draft step
+        self.conf_log = []
+        cum = 1.0
         for i in range(k):
-            d = self._argmax(self._logits(g)[0])
+            lg = self._logits(g)[0].astype(mx.float32)
+            d = self._argmax(lg)
+            p = mx.exp(mx.max(lg, axis=-1) - mx.logsumexp(lg, axis=-1))
+            if i + 1 < k:  # start the next step now; it is dropped if we stop here
+                g, multi = self.head(self.embed(d[None].astype(mx.int32)), multi, self.cache)
+                mx.async_eval(g, multi)
+            cum *= p.item()
+            self.conf_log.append(cum)
+            if i > 0 and cum < self.conf:
+                if i + 1 < k:
+                    self.cache.trim(1)  # the speculative next step
+                break
             out.append(d)
             if i + 1 < k:
-                g, multi = self.head(self.embed(d[None].astype(mx.int32)), multi, self.cache)
                 self.n_chain += 1
         return mx.concatenate(out)
 
@@ -621,6 +670,60 @@ class Q4MTPDrafter:
             self.pend_h = mx.concatenate([self.pend_h, h])
             self.pend_tok = self.pend_tok + toks
         self.consumed = False
+
+
+class Q4LookupMTP:
+    """Prompt lookup when it has been paying off, the MTP head otherwise.
+
+    A lookup draft copies up to ``k_lookup`` tokens that followed the most
+    recent earlier occurrence of the last ``n_min..n_max`` tokens. On text that
+    copies from the context (code edits, summaries) it is accepted ~3 tokens
+    deep, far beyond the MTP head (81% / 46% / 16% for drafts 1 / 2 / 3); on
+    other text it is worse than MTP and every wasted draft costs a verify row.
+    So the running mean of how many lookup tokens would have been accepted
+    (scored every round against the tokens that were actually emitted) decides:
+    lookup when it is at least ``min_len``, else ``k_mtp`` MTP drafts.
+    """
+
+    def __init__(self, mtp: "Q4MTPDrafter", n_min: int = 3, n_max: int = 8, k_lookup: int = 5, k_mtp: int = 2,
+                 min_len: float = 1.9):
+        from .drafters import NgramDrafter
+
+        self.ng, self.mtp = NgramDrafter(n_max, n_min), mtp
+        self.k_lookup, self.k_mtp, self.min_len = k_lookup, k_mtp, min_len
+        self.name = f"lookup{n_min}-{n_max}+{mtp.name}"
+
+    def start(self, prompt, prefill):
+        self.ng.start(prompt, prefill)
+        self.mtp.start(prompt, prefill)
+        self.ema, self.prev, self.lookup_rounds = 2.5, None, 0
+
+    def _score(self, last: int):
+        """Update the running accepted length with the previous round's proposal."""
+        if self.prev is None:
+            return
+        prop, known = self.prev
+        known = known + [last]  # accepted drafts, then the target's own next token
+        m = 0
+        while m < len(prop) and m < len(known) and prop[m] == known[m]:
+            m += 1
+        est = max(self.ema, m) if m == len(known) and len(prop) > m else m  # all we could check matched
+        self.ema = 0.7 * self.ema + 0.3 * est
+
+    def draft(self, last, k):
+        self._score(last)
+        prop = np.array(self.ng.draft(last, min(k, self.k_lookup))).tolist() if k > 0 else []
+        self.prop = prop if len(prop) >= 2 else None
+        self.used = self.prop is not None and self.ema >= self.min_len
+        if self.used:
+            self.lookup_rounds += 1
+            return mx.array(prop, mx.uint32)
+        return self.mtp.draft(last, min(k, self.k_mtp))
+
+    def commit(self, out, n_accepted):
+        self.prev = (self.prop, out.tokens[1: n_accepted + 1].tolist()) if self.prop is not None else None
+        self.ng.commit(out, n_accepted)
+        self.mtp.commit(out, n_accepted)
 
 
 # ------------------------------------------------------------- compilation

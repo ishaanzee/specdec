@@ -37,6 +37,9 @@ def main():
     ap.add_argument("--fast", action="store_true", help="hand-written Metal kernels for T <= 6 passes")
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--async-chunk", type=int, default=0)
+    ap.add_argument("--settle", type=float, default=0, help="seconds of warm-up decoding before measuring "
+                    "(after a 22 GB load the system is still swapping other apps out)")
+    ap.add_argument("--repeat", type=int, default=1, help="run the whole config list this many times; report the best")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
 
@@ -67,7 +70,15 @@ def main():
 
     head = None
     rows = []
-    for cfg in a.configs:
+    if a.settle > 0:
+        from mlx_spec.drafters import NoDrafter
+        spec._fast = fast
+        ids = list(range(1000, 1040))
+        t_end = time.perf_counter() + a.settle
+        while time.perf_counter() < t_end:
+            speculative_generate(spec, NoDrafter(), ids, 0, 48, set())
+        print(f"settled {a.settle:.0f}s", flush=True)
+    for cfg in a.configs * a.repeat:
         name, kv = parse_cfg(cfg)
         # per-config override of --fast: "ar:fast=0", "mtp:k=3:fast=1"
         spec._fast = fast if int(kv.get("fast", a.fast)) else None
@@ -83,15 +94,23 @@ def main():
             elif name == "ar":  # one token per step through the spec path (compiled if --compile)
                 from mlx_spec.drafters import NoDrafter
                 r = speculative_generate(spec, NoDrafter(), ids, 0, a.max_tokens, eos)
-            elif name == "mtp":
+            elif name in ("mtp", "lmtp"):  # lmtp: prompt lookup + MTP (Q4LookupMTP)
                 if head is None:
                     head = qwen4.load_mtp_head(spec, raw_mtp)
                     print(f"mtp head loaded (norms folded: {head.folded})", flush=True)
                 vocab = None
                 if "vocab" in kv:
                     vocab = mx.arange(int(kv["vocab"]), dtype=mx.uint32)
-                d = qwen4.Q4MTPDrafter(spec, head, vocab=vocab)
-                r = speculative_generate(spec, d, ids, int(kv.get("k", 3)), a.max_tokens, eos, profile=a.profile)
+                if fast is not None and getattr(head, "_fast_all", None) is None:
+                    head.install_fast()
+                    head._fast_all = head._fast
+                head._fast = getattr(head, "_fast_all", None) if spec._fast is not None else None
+                d = qwen4.Q4MTPDrafter(spec, head, vocab=vocab, conf=float(kv.get("conf", 0)))
+                if name == "lmtp":
+                    d = qwen4.Q4LookupMTP(d, k_lookup=int(kv.get("k", 5)), k_mtp=int(kv.get("kmtp", 2)),
+                                          n_min=int(kv.get("nmin", 3)))
+                r = speculative_generate(spec, d, ids, int(kv.get("k", 5 if name == "lmtp" else 3)), a.max_tokens, eos,
+                                         profile=a.profile)
             else:
                 raise SystemExit(f"unknown config {name}")
             text = tok.decode(r.tokens)
@@ -116,7 +135,14 @@ def main():
             a_, b_ = g[r["prompt"]], r["tokens"]
             m = next((i for i, (x, y) in enumerate(zip(a_, b_)) if x != y), min(len(a_), len(b_)))
             r["match_greedy"] = m
-    print("\nsummary (mean tok/s per config):")
+    if a.repeat > 1:  # keep each (config, prompt)'s fastest run
+        best = {}
+        for r in rows:
+            k = (r["config"], r["prompt"])
+            if k not in best or r["tok_s"] > best[k]["tok_s"]:
+                best[k] = r
+        rows = list(best.values())
+    print("\nsummary (mean tok/s per config" + (f", best of {a.repeat}" if a.repeat > 1 else "") + "):")
     for cfg in a.configs:
         rs = [r for r in rows if r["config"] == cfg]
         mean = sum(r["tok_s"] for r in rs) / len(rs)

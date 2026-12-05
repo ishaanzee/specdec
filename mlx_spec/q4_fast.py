@@ -39,7 +39,7 @@ def _check(m, bits, group, what):
 
 
 class _HC:
-    """A ``GatedResidual`` on ``hc_mix2``."""
+    """A ``GatedResidual`` on ``hc_mix``."""
 
     def __init__(self, m):
         _check(m.input_mix_weight_down, 8, 64, "hc down")
@@ -50,7 +50,7 @@ class _HC:
         self.eps = m.hc_norm.eps
 
     def __call__(self, h):
-        return K.hc_mix2(h, self.wt, self.down, self.up, n_rows=self.n, eps=self.eps)
+        return K.hc_mix(h, self.wt, self.down, self.up, n_rows=self.n, eps=self.eps)
 
 
 class _MoE:
