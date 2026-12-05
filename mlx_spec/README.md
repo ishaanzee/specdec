@@ -212,3 +212,24 @@ SPECDEC_CPU=1 .venv/bin/python tests/smoke_server_27b.py --model <tiny dir> --dr
 
 The smoke test starts and stops its own server inside the one `gpu.py`
 command, on port 8091. Results go to `results/mlx_server_smoke.json`.
+
+## Qwen4-35B-A3B (`qwen4.py`, `q4_kernels.py`, `q4_fast.py`)
+
+A second target, the MoE / gated-delta / hyper-connection Qwen4 with its
+13 GB n-gram table kept on SSD. Notes and numbers: `notes/qwen4.md`.
+
+```
+.venv/bin/python scripts/q4_chat.py                      # chat: kernels, fused MTP loop, 6-bit dense matrices
+.venv/bin/python scripts/q4_chat.py --dense "" --lookup  # the checkpoint's 8-bit matrices; prompt lookup on
+.venv/bin/python scripts/q4_bench.py --compile --settle 45 --repeat 3 --dense all=6 \
+    --configs ar:fast=1 fmtp:k=2:conf=0.35:vocab=65536   # plain decode and the default loop
+.venv/bin/python -m pytest tests/test_q4_kernels.py -q   # kernels vs fp32 references, no checkpoint needed
+```
+
+- `q4_kernels.py`: hand-written Metal kernels for passes of up to 6 rows (mixer,
+  gated-delta layer, MoE, attention projections), 4/5/6/8-bit weights.
+- `q4_fast.py`: wires them per layer; `install(spec)` switches `Q4Spec.forward`
+  to them for short passes, prefill stays on mlx-lm's ops.
+- `qwen4.py`: loader (`load`), in-memory requantization (`requantize`), rollback
+  caches, MTP head and drafters, `fused_generate` (drafting and accept/reject
+  on the GPU, one sync per round).
