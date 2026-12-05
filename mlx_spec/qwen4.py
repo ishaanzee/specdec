@@ -415,6 +415,78 @@ def load(path: str | Path, offload_ngram: bool = True):
     return model, config, store, raw_mtp
 
 
+# ------------------------------------------------------------ requantization
+# The checkpoint gives 8 bits to every matrix outside the experts. They are a
+# small part of the file but 65% of the bytes read per token (1.86 of 2.85 GB:
+# gated-delta projections 1.07 GB, mixers 0.36, attention 0.30, shared expert
+# 0.13), and decoding is memory-bound. ``requantize`` rewrites chosen groups at
+# fewer bits in memory (from the 8-bit values; a few seconds at load).
+DENSE_GROUPS = ("gdn", "hc", "att", "shared", "head")
+
+
+def dense_modules(model, group: str, head=None) -> list:
+    """The quantized linears of one group (plus the MTP head's, when given)."""
+    out = []
+    layers = list(model.model.layers) + (list(head.layers) if head is not None else [])
+    for layer in layers:
+        if group == "gdn" and layer.layer_type == "linear_attention":
+            g = layer.linear_attn
+            g = getattr(g, "gdn", g)
+            out += [g.in_proj_qkv, g.in_proj_z, g.out_proj]
+        if group == "att" and layer.layer_type != "linear_attention":
+            a = layer.self_attn
+            out += [a.q_proj, a.k_proj, a.v_proj, a.o_proj, a.indexer.index_qk_proj]
+        if group == "hc":
+            for h in (layer.attn_hyper_connection, layer.mlp_hyper_connection):
+                out += [h.input_mix_weight_down, h.input_mix_weight_up]
+        if group == "shared":
+            se = layer.mlp.shared_expert
+            out += [se.gate_proj, se.up_proj, se.down_proj]
+    if group == "hc":
+        for m in [model.model] + ([head] if head is not None else []):
+            out += [m.hyper_connection_mixer.input_mix_weight_down, m.hyper_connection_mixer.input_mix_weight_up]
+    if group == "head":
+        out = [model.lm_head]
+    return out
+
+
+def parse_dense(spec: str) -> dict:
+    """``"gdn=5,hc=5:32,att=6"`` -> {group: (bits, group_size)}; ``"all=5"`` sets
+    every group but the head."""
+    out = {}
+    for part in filter(None, (spec or "").split(",")):
+        name, val = part.split("=")
+        bits, _, gs = val.partition(":")
+        fmt = (int(bits), int(gs or 64))
+        for g in (DENSE_GROUPS[:-1] if name == "all" else (name,)):
+            if g not in DENSE_GROUPS:
+                raise ValueError(f"unknown group {g!r}; one of {DENSE_GROUPS} or all")
+            out[g] = fmt
+    return out
+
+
+def requantize(model, spec, head=None) -> float:
+    """Requantize groups of dense matrices in place. ``spec``: a ``parse_dense``
+    string or dict. Call before ``compile_layers`` / ``q4_fast.install`` (they
+    capture the arrays). Returns the bytes saved per decoded token."""
+    spec = parse_dense(spec) if isinstance(spec, str) else spec
+    saved = 0
+    for group, (bits, gs) in spec.items():
+        for m in dense_modules(model, group, head):
+            if (m.bits, m.group_size) == (bits, gs):
+                continue
+            before = m.weight.nbytes + 2 * m.scales.nbytes
+            w = mx.dequantize(m.weight, m.scales.astype(mx.float32), m.biases.astype(mx.float32),
+                              group_size=m.group_size, bits=m.bits)
+            q, sc, bi = mx.quantize(w, gs, bits)
+            m.weight, m.scales, m.biases = q, sc.astype(mx.bfloat16), bi.astype(mx.bfloat16)
+            m.bits, m.group_size = bits, gs
+            mx.eval(m.weight, m.scales, m.biases)
+            saved += before - (m.weight.nbytes + 2 * m.scales.nbytes)
+    mx.clear_cache()
+    return saved
+
+
 # ------------------------------------------------------------ spec wrapper
 class Q4Spec:
     def __init__(self, model):
@@ -529,15 +601,25 @@ class Q4MTPHead(nn.Module):
             att = fast[0]
             h = fast[2](emb, hidden)
             mask = create_attention_mask(h, cache=cache[0])
-            h = h.reshape(T, -1)
-            x, aux = att.pre(h)
-            o = self.layers[0].self_attn(x[None], mask, cache)
-            multi = att.post(h, o.reshape(T, -1), aux)
+            multi = att(h.reshape(T, -1), mask, cache)
             return self._fast_mix(multi)[None], multi[None]
         h = self._embed(emb, hidden)
         mask = create_attention_mask(h, cache=cache[0])
         multi = self.layers[0](h, mask=mask, conv_mask=None, cache=cache, ids=None)
         return self.hyper_connection_mixer(multi), multi
+
+    def step_at(self, emb, hidden, cache, pos, n_visible, tail: int):
+        """One chained draft step whose place in the sequence is only known on
+        the GPU: position ``pos`` (int array), attending to the cache rows
+        ``< n_visible`` (int array) and ``>= tail`` (earlier chained steps and
+        itself). The row is appended at the end of the cache and dropped later
+        with everything from ``n_visible`` on. Kernel path only."""
+        att, embed = self._fast[0], self._fast[2]
+        h = embed(emb, hidden).reshape(1, -1)
+        j = mx.arange(cache[0].offset + 1)
+        mask = (j < n_visible) | (j >= tail)
+        multi = att(h, mask, cache, off=pos.astype(mx.uint32).reshape(1))
+        return self._fast_mix(multi)[None], multi[None]
 
 
 def load_mtp_head(spec: Q4Spec, raw: dict, fold: bool = True) -> Q4MTPHead:
@@ -670,6 +752,130 @@ class Q4MTPDrafter:
             self.pend_h = mx.concatenate([self.pend_h, h])
             self.pend_tok = self.pend_tok + toks
         self.consumed = False
+
+
+class Q4FusedMTP:
+    """MTP drafts computed inside the verify pass's graph (greedy decoding).
+
+    The classic loop syncs three times per round (two draft steps, the verify)
+    and the GPU idles while Python reads each result. Here the verify graph
+    continues on the GPU: the accepted count ``n`` is computed there, the head
+    runs over all T rows with the target's own tokens (rows after ``n`` are
+    garbage, later rows cannot affect earlier ones, and they are trimmed), row
+    ``n`` gives the first draft, and the chained steps take their position and
+    visible context from ``n`` (``Q4MTPHead.step_at``). One sync per round.
+    """
+
+    def __init__(self, spec: Q4Spec, head: Q4MTPHead, vocab: Optional[mx.array] = None, name: str = "fmtp"):
+        if getattr(head, "_fast", None) is None or not head._fast[0].fused:
+            raise ValueError("Q4FusedMTP needs head.install_fast() with the fused attention path")
+        self.d = Q4MTPDrafter(spec, head, name=name, vocab=vocab)  # for the trimmed head and the prompt pass
+        self.spec, self.head, self.name = spec, head, name
+        self.embed = spec.inner.embed_tokens
+
+    def room(self, n_tokens: int) -> bool:
+        """Whether a context of ``n_tokens`` stays on the head's fused attention path."""
+        return n_tokens + 2 * q4_fast.MAX_T <= self.head.layers[0].self_attn.indexer.token_budget
+
+    def start(self, prompt: List[int], prefill: ForwardOutput):
+        hs = prefill.hidden
+        self.cache = self.d.make_cache()
+        if len(prompt) > 1:
+            self.head(self.embed(mx.array(prompt[1:], mx.int32)[None]), hs[None, :-1], self.cache)
+            mx.eval(self.cache.state)
+
+    def attach(self, hidden: mx.array, target: mx.array, n: mx.array, k: int):
+        """Lazy drafts for the next round. ``hidden`` [T, hc * d] and ``target`` [T]
+        of a pass, ``n`` (int array) the row whose target token comes next.
+        Returns ``(drafts [k] uint32, cum [k] f32)``: cum[i] is the product of
+        the head's top-1 probabilities of drafts 0..i."""
+        T = hidden.shape[0]
+        base = self.cache[0].offset
+        g, multi = self.head(self.embed(target.astype(mx.int32)[None]), hidden[None], self.cache)
+        g, multi = mx.take(g[0], n, axis=0)[None, None], mx.take(multi[0], n, axis=0)[None, None]
+        drafts, cums, cum = [], [], None
+        for i in range(k):
+            lg = self.d._logits(g)[0].astype(mx.float32)
+            d = self.d._argmax(lg)
+            p = mx.exp(mx.max(lg, axis=-1) - mx.logsumexp(lg, axis=-1))
+            cum = p if cum is None else cum * p
+            drafts.append(d)
+            cums.append(cum)
+            if i + 1 < k:
+                g, multi = self.head.step_at(self.embed(d[None].astype(mx.int32)), multi, self.cache,
+                                             pos=base + n + 1 + i, n_visible=base + n + 1, tail=base + T)
+        self._drop = (T, k)
+        return mx.concatenate(drafts), mx.concatenate(cums)
+
+    def finish(self, n: int):
+        """Keep the head's rows up to ``n``; drop the others and the chained steps."""
+        T, k = self._drop
+        self.cache.trim(T - (n + 1) + (k - 1))
+
+
+def fused_generate(spec: Q4Spec, drafter: Q4FusedMTP, prompt: List[int], k: int = 2, max_tokens: int = 256,
+                   eos=(), conf: float = 0.35, round_log: Optional[list] = None):
+    """Greedy speculative decoding with one sync per round (see ``Q4FusedMTP``).
+    Same acceptance rule and output as ``decode.speculative_generate`` with a
+    ``Q4MTPDrafter(conf=conf)``: up to ``k`` drafts, the i-th (i > 0) only while
+    the cumulative draft confidence is >= ``conf``. ``round_log`` collects
+    (drafts sent, drafts accepted, seconds) per round."""
+    import time
+
+    from .decode import GenResult, _finish
+
+    cache = spec.make_cache()
+    mx.synchronize()
+    t0 = time.perf_counter()
+    pre = spec.prefill(mx.array(prompt, mx.uint32), cache)
+    last = mx.argmax(pre.logits[-1], axis=-1).item()
+    drafter.start(prompt, pre)
+    t1 = time.perf_counter()
+    res = GenResult([last], len(prompt), t1 - t0, 0.0)
+    done = last in eos or max_tokens <= 1
+
+    def pick(d, cum, room):
+        d, cum = d.tolist(), cum.tolist()
+        keep = 1
+        while keep < len(d) and cum[keep] >= conf:
+            keep += 1
+        return d[: max(0, min(keep, room))]
+
+    if not done:
+        # drafts after the prompt: the head's row for (last hidden, first token), n = 0
+        d, cum = drafter.attach(pre.hidden[-1:], mx.array([last], mx.uint32), mx.array(0), k)
+        mx.eval(d, cum)
+        drafter.finish(0)
+        drafts = pick(d, cum, max_tokens - 2)
+    while not done:
+        tic = time.perf_counter()
+        nd = len(drafts)
+        out = spec.forward(mx.array([last] + drafts, mx.uint32), cache)
+        target = mx.argmax(out.logits, axis=-1).astype(mx.uint32)
+        if nd:
+            match = target[:nd] == mx.array(drafts, mx.uint32)
+            n_arr = mx.cumprod(match.astype(mx.int32)).sum()
+        else:
+            n_arr = mx.array(0)
+        d, cum = drafter.attach(out.hidden, target, n_arr, k)
+        mx.eval(target, n_arr, d, cum)
+        n = n_arr.item()
+        nxt = target[n].item()
+        spec.commit(cache, n + 1, out)
+        drafter.finish(n)
+        res.rounds += 1
+        res.draft_n += nd
+        res.draft_accepted += n
+        if nd:
+            res.accept_hist += [0] * (n + 1 - len(res.accept_hist))
+            res.accept_hist[n] += 1
+        res.tokens, done = _finish(res.tokens + drafts[:n] + [nxt], eos, max_tokens)
+        last = nxt
+        drafts = pick(d, cum, max_tokens - len(res.tokens) - 1)
+        if round_log is not None:
+            round_log.append((nd, n, time.perf_counter() - tic))
+    res.gen_s = time.perf_counter() - t1
+    return res
 
 
 class Q4LookupMTP:

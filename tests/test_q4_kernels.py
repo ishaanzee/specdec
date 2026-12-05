@@ -30,7 +30,11 @@ def qlin(n, k, bits, group, scale=0.05, lead=()):
     s, b = s.astype(BF), b.astype(BF)
     deq = mx.dequantize(q, s.astype(mx.float32), b.astype(mx.float32), group_size=group, bits=bits)
     sh = lambda a: a.reshape(lead + (n, a.shape[-1]))
-    return (sh(q), sh(s), sh(b)), deq.reshape(lead + (n, k))
+    return K.QW(sh(q), sh(s), sh(b), bits, group), deq.reshape(lead + (n, k))
+
+
+# formats of the dense matrices the kernels read (the checkpoint ships 8-bit group 64 / 128)
+FORMATS = [(8, 64), (8, 128), (6, 64), (5, 64), (5, 32), (4, 64), (4, 32)]
 
 
 def rel(got, ref):
@@ -65,9 +69,10 @@ def ref_hc(h, wt, down, up, n_rows):
 
 @pytest.mark.parametrize("T", [1, 3, 4])
 @pytest.mark.parametrize("n_rows", [260, 256])
-def test_hc_mix(T, n_rows):
-    down, down_f = qlin(n_rows, HC * D, 8, 64)
-    up, up_f = qlin(HC * D, LR, 8, 64, scale=0.2)
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_hc_mix(T, n_rows, fmt):
+    down, down_f = qlin(n_rows, HC * D, *fmt)
+    up, up_f = qlin(HC * D, LR, *fmt, scale=0.2)
     wt = bf(1 + 0.1 * mx.random.normal((HC * D,)))
     h = bf(mx.random.normal((T, HC * D)) * mx.random.uniform(0.2, 3, (T, 1)))
     for kp in (4, 8):
@@ -94,11 +99,11 @@ def test_hc_inject():
 E, HID, TOPK = 32, 512, 8
 
 
-def moe_weights():
+def moe_weights(fmt=(8, 128)):
     w = dict(router=bf(mx.random.normal((E, D)) * 0.05))
-    w["sg"], w["sg_f"] = qlin(HID, D, 8, 128)
-    w["su"], w["su_f"] = qlin(HID, D, 8, 128)
-    w["sd"], w["sd_f"] = qlin(D, HID, 8, 128)
+    w["sg"], w["sg_f"] = qlin(HID, D, *fmt)
+    w["su"], w["su_f"] = qlin(HID, D, *fmt)
+    w["sd"], w["sd_f"] = qlin(D, HID, *fmt)
     w["ssg"], w["ssg_f"] = qlin(1, D, 8, 64)
     w["eg"], w["eg_f"] = qlin(HID, D, 4, 64, lead=(E,))
     w["eu"], w["eu_f"] = qlin(HID, D, 4, 64, lead=(E,))
@@ -130,8 +135,9 @@ def ref_moe(w, x, h, aux):
 
 
 @pytest.mark.parametrize("T", [1, 2, 4])
-def test_moe(T):
-    w = moe_weights()
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_moe(T, fmt):
+    w = moe_weights(fmt)
     base = mx.random.normal((1, D))
     x = bf((base + 0.5 * mx.random.normal((T, D))) * 0.6)     # correlated rows: shared experts
     h = bf(mx.random.normal((T, HC * D)))
@@ -164,12 +170,12 @@ def test_moe(T):
 HK, HV, DK, CD, KS = 16, 32, 128, 8192, 4
 
 
-def gdn_weights():
+def gdn_weights(fmt=(8, 64)):
     w = {}
-    w["qkv"], w["qkv_f"] = qlin(CD, D, 8, 64)
+    w["qkv"], w["qkv_f"] = qlin(CD, D, *fmt)
     w["a"], w["a_f"] = qlin(HV, D, 8, 64)
     w["b"], w["b_f"] = qlin(HV, D, 8, 64)
-    w["out"], w["out_f"] = qlin(D, HV * DK, 8, 64)
+    w["out"], w["out_f"] = qlin(D, HV * DK, *fmt)
     w["conv"] = bf(mx.random.normal((CD, KS, 1)) * 0.5)
     w["A_log"], w["dt_bias"] = bf(mx.random.normal((HV,))), bf(mx.random.normal((HV,)))
     w["nw"] = bf(1 + 0.1 * mx.random.normal((DK,)))
@@ -202,8 +208,9 @@ def run_gdn_in(w, x, conv_state, replay=None):
 
 
 @pytest.mark.parametrize("T", [1, 2, 5])
-def test_gdn_in(T):
-    w = gdn_weights()
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_gdn_in(T, fmt):
+    w = gdn_weights(fmt)
     x = bf(mx.random.normal((T, D)) * 0.5)
     cs = bf(mx.random.normal((KS - 1, CD)) * 2)
     q, k, v, g, beta, conv_new, qkv = run_gdn_in(w, x, cs)
@@ -219,10 +226,11 @@ def test_gdn_in(T):
     assert mx.array_equal(conv_new[0], ci[-(KS - 1):])
 
 
-def test_gdn_rec_and_out():
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_gdn_rec_and_out(fmt):
     from mlx_lm.kernels.gated_delta import gated_delta_kernel
 
-    w = gdn_weights()
+    w = gdn_weights(fmt)
     T = 4
     x = bf(mx.random.normal((T, D)) * 0.5)
     cs = bf(mx.random.normal((KS - 1, CD)) * 2)
@@ -271,3 +279,41 @@ def test_deferred_rollback(n_keep):
         assert mx.array_equal(a, b)
     assert mx.array_equal(conv_mid[0], cs1) and mx.array_equal(s_mid, s1)
     assert mx.array_equal(u2, u1) and mx.array_equal(st2, st1)
+
+
+# ---------------------------------------------------------------- attention
+@pytest.mark.parametrize("T", [1, 3, 4])
+@pytest.mark.parametrize("fmt", [(8, 64), (6, 64), (5, 64), (4, 32)])
+def test_attention(T, fmt):
+    NH, NKV, HD, IKD = 16, 2, 256, 128
+    q_w, q_f = qlin(2 * NH * HD, D, *fmt)
+    k_w, k_f = qlin(NKV * HD, D, *fmt)
+    v_w, v_f = qlin(NKV * HD, D, *fmt)
+    i_w, i_f = qlin(4 * IKD + IKD, D, *fmt)
+    o_w, o_f = qlin(D, NH * HD, *fmt)
+    qn, kn = bf(1 + 0.1 * mx.random.normal((HD,))), bf(1 + 0.1 * mx.random.normal((HD,)))
+    x = bf(mx.random.normal((T, D)) * 0.5)
+    off = 1234
+    rope = nn.RoPE(64, base=1e6)
+    q, sg, k, v, ik = K.att_in(x, q_w, k_w, v_w, i_w, qn, kn, mx.array([off], mx.uint32), rope_base=1e6)
+
+    xf = x.astype(mx.float32)
+    pq = (xf @ q_f.T).astype(BF).astype(mx.float32).reshape(T, NH, 2 * HD)
+    rq, rgate = pq[..., :HD], pq[..., HD:]
+    norm = lambda a, w: a * mx.rsqrt((a * a).mean(-1, keepdims=True) + 1e-6) * w.astype(mx.float32)
+    rq = rope(norm(rq, qn).transpose(1, 0, 2)[None], offset=off)                      # [1, NH, T, HD]
+    pk = (xf @ k_f.T).astype(BF).astype(mx.float32).reshape(T, NKV, HD)
+    rk = rope(norm(pk, kn).transpose(1, 0, 2)[None], offset=off)
+    rv = (xf @ v_f.T).reshape(T, NKV, HD).transpose(1, 0, 2)[None]
+    assert rel(q, rq) < 2 * BF_TOL and rel(k, rk) < 2 * BF_TOL and rel(v, rv) < BF_TOL
+    assert rel(sg, mx.sigmoid(rgate).reshape(T, -1)) < 2e-2          # through a bf16 gate that may round differently
+    assert rel(ik, (xf @ i_f.T)[:, 4 * IKD:][None]) < BF_TOL
+
+    a = bf(mx.random.normal((1, NH, T, HD)))
+    h = bf(mx.random.normal((T, HC * D)))
+    aux = mx.random.uniform(0.5, 1.5, (T, 264))
+    hn = K.att_out(a, sg, o_w, h, aux)
+    xo = a.astype(mx.float32)[0].transpose(1, 0, 2).reshape(T, -1) * sg
+    o = xo @ o_f.T
+    ref = (h.astype(mx.float32).reshape(T, HC, D) + o[:, None] * aux[:, LR:LR + HC][..., None]).reshape(T, -1)
+    assert rel(hn, ref) < BF_TOL

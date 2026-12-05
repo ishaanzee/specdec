@@ -40,6 +40,8 @@ def main():
     ap.add_argument("--settle", type=float, default=0, help="seconds of warm-up decoding before measuring "
                     "(after a 22 GB load the system is still swapping other apps out)")
     ap.add_argument("--repeat", type=int, default=1, help="run the whole config list this many times; report the best")
+    ap.add_argument("--dense", default="", help='requantize dense matrices in memory, e.g. "gdn=5,att=5,hc=6,shared=6" '
+                    "(see qwen4.requantize; changes the model slightly)")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
 
@@ -47,11 +49,17 @@ def main():
     model, config, store, raw_mtp = qwen4.load(a.model)
     print(f"loaded in {time.perf_counter() - t:.1f}s, active mem {mx.get_active_memory() / 1e9:.1f} GB", flush=True)
     spec = qwen4.Q4Spec(model)
+    head = None
+    if a.dense:
+        if any(c.startswith(("mtp", "lmtp")) for c in a.configs):
+            head = qwen4.load_mtp_head(spec, raw_mtp)
+        saved = qwen4.requantize(model, a.dense, head)
+        print(f"requantized {a.dense}: {saved / 1e6:.0f} MB fewer weight bytes", flush=True)
     if a.compile:
         qwen4.compile_layers(spec)
         spec.async_chunk = a.async_chunk
     fast = None
-    if a.fast or any("fast=1" in c for c in a.configs):
+    if a.fast or any("fast=1" in c or c.startswith("fmtp") for c in a.configs):
         q4_fast.install(spec)
         fast = spec._fast
     tok = AutoTokenizer.from_pretrained(a.tok)
@@ -68,7 +76,6 @@ def main():
         keep = a.prompts.split(",")
         prompts = [p for p in prompts if p["id"] in keep]
 
-    head = None
     rows = []
     if a.settle > 0:
         from mlx_spec.drafters import NoDrafter
@@ -94,6 +101,17 @@ def main():
             elif name == "ar":  # one token per step through the spec path (compiled if --compile)
                 from mlx_spec.drafters import NoDrafter
                 r = speculative_generate(spec, NoDrafter(), ids, 0, a.max_tokens, eos)
+            elif name == "fmtp":  # MTP drafts fused into the verify graph, one sync per round (kernels only)
+                if head is None:
+                    head = qwen4.load_mtp_head(spec, raw_mtp)
+                if getattr(head, "_fast_all", None) is None:
+                    head.install_fast()
+                    head._fast_all = head._fast
+                spec._fast, head._fast = fast, head._fast_all
+                vocab = mx.arange(int(kv["vocab"]), dtype=mx.uint32) if "vocab" in kv else None
+                d = qwen4.Q4FusedMTP(spec, head, vocab=vocab)
+                r = qwen4.fused_generate(spec, d, ids, int(kv.get("k", 2)), a.max_tokens, eos,
+                                         conf=float(kv.get("conf", 0.35)))
             elif name in ("mtp", "lmtp"):  # lmtp: prompt lookup + MTP (Q4LookupMTP)
                 if head is None:
                     head = qwen4.load_mtp_head(spec, raw_mtp)

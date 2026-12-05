@@ -36,7 +36,7 @@ Tests: ``tests/test_q4_kernels.py`` (random weights, fp32 references).
 from __future__ import annotations
 
 import hashlib
-from typing import Dict, Tuple
+from typing import Dict, NamedTuple, Tuple
 
 import mlx.core as mx
 
@@ -44,7 +44,58 @@ _HEADER = """
 #include <metal_simdgroup>
 inline float q4_sigmoid(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
 inline float q4_silu(float x) { return x * q4_sigmoid(x); }
+// The 8 consecutive BITS-bit values from value index k (a multiple of 8) of an
+// affine-quantized row stored as uint32 words (MLX's little-endian bit stream).
+template <int BITS>
+inline void q4_unpack8(const device uint32_t* row, int k, thread float* dst) {
+    const int byte = k * BITS / 8;
+    const device uint32_t* p = row + byte / 4;
+    if (BITS == 8) {
+        uint32_t a = p[0];
+        uint32_t b = p[1];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            dst[i] = float((a >> (8 * i)) & 0xffu);
+            dst[4 + i] = float((b >> (8 * i)) & 0xffu);
+        }
+    } else if (BITS == 4) {
+        uint32_t a = p[0];
+#pragma unroll
+        for (int i = 0; i < 8; i++) dst[i] = float((a >> (4 * i)) & 0xfu);
+    } else {
+        // 5 or 6 bits: 40 / 48 bits that start at a byte offset inside two words.
+        // lo = the first 32 of them, hi = the rest (32-bit operations only).
+        const uint sh = uint(byte % 4) * 8u;
+        const uint32_t a = p[0];
+        const uint32_t b = p[1];
+        const uint32_t lo = sh == 0u ? a : (a >> sh) | (b << (32u - sh));
+        const uint32_t hi = b >> sh;
+        constexpr uint M = (1u << BITS) - 1u;
+        constexpr int NLO = 32 / BITS;        // values that lie entirely in lo
+#pragma unroll
+        for (int i = 0; i < NLO; i++) dst[i] = float((lo >> (BITS * i)) & M);
+        // the value that straddles lo / hi, then the ones in hi
+        constexpr int REM = 32 - NLO * BITS;  // its bits in lo
+        dst[NLO] = float(((lo >> (NLO * BITS)) | (hi << REM)) & M);
+#pragma unroll
+        for (int i = NLO + 1; i < 8; i++) dst[i] = float((hi >> (BITS * i - 32)) & M);
+    }
+}
 """
+
+
+class QW(NamedTuple):
+    """An affine-quantized weight: packed words, scales, biases, bits, group size."""
+
+    w: mx.array
+    s: mx.array
+    b: mx.array
+    bits: int = 8
+    group: int = 64
+
+
+def _qw(x, bits: int = 8, group: int = 64) -> QW:
+    return x if isinstance(x, QW) else QW(x[0], x[1], x[2], bits, group)
 
 _KERNELS: Dict[Tuple, object] = {}
 
@@ -81,7 +132,7 @@ def _hc_down_source(eps: float) -> str:
     constexpr int BLOCK = 32 * V;
     constexpr int R = 4;                  // weight rows per row group
     constexpr int KD = HC * D;
-    constexpr int KG = KD / 64;
+    constexpr int KG = KD / GD;
     constexpr int KPS = KP / HC;          // simdgroups per stream
     constexpr int SPAN = D / KPS;         // k range of one simdgroup
     constexpr int NPAD = (N + R - 1) / R * R;
@@ -101,21 +152,14 @@ def _hc_down_source(eps: float) -> str:
     }}
     for (int blk = 0; blk < SPAN / BLOCK; blk++) {{
         const int k = kbase + blk * BLOCK + int(lane) * V;
-        const int g = k / 64;
+        const int g = k / GD;
         float wq[R][V];
         float sc[R];
         float bi[R];
 #pragma unroll
         for (int r = 0; r < R; r++) {{
             const int row = min(row0 + r, N - 1);
-            const device uint32_t* p = w + size_t(row) * (KD / 4) + k / 4;
-            uint32_t q0 = p[0];
-            uint32_t q1 = p[1];
-#pragma unroll
-            for (int i = 0; i < 4; i++) {{
-                wq[r][i] = float((q0 >> (8 * i)) & 0xffu);
-                wq[r][4 + i] = float((q1 >> (8 * i)) & 0xffu);
-            }}
+            q4_unpack8<BD>(w + size_t(row) * (KD * BD / 32), k, wq[r]);
             sc[r] = float(scales[row * KG + g]);
             bi[r] = float(biases[row * KG + g]);
         }}
@@ -199,9 +243,9 @@ _HC_UP = """
     const int s = lane / KL;
     const int kl = lane % KL;
     const int row = s * D + n;
-    const device uint32_t* p = w + size_t(row) * (LR / 4) + kl * (VL / 4);
-    const float sc = float(scales[row * (LR / 64) + kl * VL / 64]);
-    const float bi = float(biases[row * (LR / 64) + kl * VL / 64]);
+    const device uint32_t* rowp = w + size_t(row) * (LR * BU / 32);
+    const float sc = float(scales[row * (LR / GU) + kl * VL / GU]);
+    const float bi = float(biases[row * (LR / GU) + kl * VL / GU]);
     float d[NT];
     float xs[NT];
 #pragma unroll
@@ -210,14 +254,15 @@ _HC_UP = """
         xs[t] = 0.0f;
     }
 #pragma unroll
-    for (int j = 0; j < VL / 4; j++) {
-        uint32_t qw = p[j];
+    for (int j = 0; j < VL / 8; j++) {
+        float wq[8];
+        q4_unpack8<BU>(rowp, kl * VL + j * 8, wq);
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            float wv = float((qw >> (8 * i)) & 0xffu);
+        for (int i = 0; i < 8; i++) {
+            float wv = wq[i];
 #pragma unroll
             for (int t = 0; t < NT; t++) {
-                float lv = aux[t * AUXW + kl * VL + j * 4 + i];
+                float lv = aux[t * AUXW + kl * VL + j * 8 + i];
                 d[t] = fma(lv, wv, d[t]);
                 xs[t] += lv;
             }
@@ -241,8 +286,8 @@ def hc_mix(h: mx.array, wt: mx.array, down, up, *, n_rows: int, lowrank: int = 2
             eps: float = 1e-6, kp: int = 8):
     """One ``GatedResidual`` for ``h`` [T, hc*d] (bf16).
 
-    ``down`` / ``up`` are (weight, scales, biases) of the two 8-bit, group 64
-    quantized linears; ``n_rows`` is the down matrix's row count (lowrank, plus
+    ``down`` / ``up`` are the two quantized linears (``QW``, or (weight, scales,
+    biases) for 8-bit group 64); ``n_rows`` is the down matrix's row count (lowrank, plus
     hc inject rows when the mixer combines). The down matvec is split over
     ``kp`` simdgroups per group of 4 rows (it has only 260 rows: one simdgroup
     per row group leaves the GPU mostly idle); the up matvec uses one simdgroup
@@ -257,12 +302,16 @@ def hc_mix(h: mx.array, wt: mx.array, down, up, *, n_rows: int, lowrank: int = 2
     d = KD // hc
     assert hc == 4 and lowrank == 256 and kp % hc == 0
     n_pad = (n_rows + 3) // 4 * 4
+    down, up = _qw(down), _qw(up)
+    assert up.group >= 32
     tmpl = [("T", h.dtype), ("NT", T), ("N", n_rows), ("LR", lowrank), ("HC", hc), ("D", d)]
     (aux,) = _kernel("hc_down", ["h", "wt", "w", "scales", "biases"], ["aux"], _hc_down_source(eps))(
-        inputs=[h, wt] + list(down), template=tmpl + [("KP", kp)], output_shapes=[(T, n_pad + hc)],
+        inputs=[h, wt, *down[:3]], template=tmpl + [("KP", kp), ("BD", down.bits), ("GD", down.group)],
+        output_shapes=[(T, n_pad + hc)],
         output_dtypes=[mx.float32], grid=(32, kp * (n_pad // 4), 1), threadgroup=(32, kp, 1))
     (mixed,) = _kernel("hc_up", ["h", "wt", "aux", "w", "scales", "biases"], ["mixed"], _HC_UP)(
-        inputs=[h, wt, aux] + list(up), template=tmpl + [("NSG", 2)], output_shapes=[(T, d)],
+        inputs=[h, wt, aux, *up[:3]], template=tmpl + [("NSG", 2), ("BU", up.bits), ("GU", up.group)],
+        output_shapes=[(T, d)],
         output_dtypes=[h.dtype], **_grid(d))
     return mixed, aux
 
@@ -287,17 +336,6 @@ def hc_inject(h: mx.array, o: mx.array, aux: mx.array, *, lowrank: int = 256, hc
 
 
 # ------------------------------------------------------------------------- MoE
-_Q8 = """
-                uint32_t q0 = p[0];
-                uint32_t q1 = p[1];
-                float wq[8];
-#pragma unroll
-                for (int i = 0; i < 4; i++) {
-                    wq[i] = float((q0 >> (8 * i)) & 0xffu);
-                    wq[4 + i] = float((q1 >> (8 * i)) & 0xffu);
-                }
-"""
-
 _MOE_IN = _IDS + """
     constexpr int V = 8;
     constexpr int BLOCK = 32 * V;
@@ -355,10 +393,10 @@ _MOE_IN = _IDS + """
 #pragma unroll
             for (int r = 0; r < 4; r++) {
                 const int row = j0 + (r & 1);
-                const device uint32_t* p = (r < 2 ? gw : uw) + row * (D / 4) + k / 4;
                 float sc = float((r < 2 ? gs : us)[row * (D / GSS) + g]);
                 float bi = float((r < 2 ? gb : ub)[row * (D / GSS) + g]);
-""" + _Q8 + """
+                float wq[8];
+                q4_unpack8<BS>((r < 2 ? gw : uw) + size_t(row) * (D * BS / 32), k, wq);
 #pragma unroll
                 for (int t = 0; t < NT; t++) {
                     float d = 0.0f;
@@ -382,10 +420,10 @@ _MOE_IN = _IDS + """
     } else if (sg == NR_SG + NS_SG) {
         for (int blk = 0; blk < NB; blk++) {
             const int k = blk * BLOCK + int(lane) * V;
-            const device uint32_t* p = sw + k / 4;
             float sc = float(ss[k / 64]);
             float bi = float(sb[k / 64]);
-""" + _Q8 + """
+            float wq[8];
+            q4_unpack8<8>(sw, k, wq);
 #pragma unroll
             for (int t = 0; t < NT; t++) {
                 float d = 0.0f;
@@ -411,18 +449,22 @@ _MOE_IN = _IDS + """
 def moe_in(x, router_w, sh_gate, sh_up, sh_sgate, *, shared_group: int = 128):
     """Router logits, the shared expert's hidden activation and its gate, in one pass.
 
-    ``x`` [T, d] bf16; ``router_w`` [E, d] bf16; ``sh_gate`` / ``sh_up`` 8-bit
-    (weight, scales, biases) [SH, d]; ``sh_sgate`` 8-bit group 64 [1, d].
+    ``x`` [T, d] bf16; ``router_w`` [E, d] bf16; ``sh_gate`` / ``sh_up`` [SH, d]
+    (``QW`` of one format, or 8-bit tuples with ``shared_group``); ``sh_sgate``
+    8-bit group 64 [1, d].
     Returns ``logits`` [T, E], ``sh`` [T, SH] = silu(gate x) * (up x), ``sgt`` [T]
     = sigmoid(shared_expert_gate x), all f32.
     """
     T, D = x.shape
     E = router_w.shape[0]
     SH = sh_gate[0].shape[0]
+    sh_gate, sh_up = _qw(sh_gate, 8, shared_group), _qw(sh_up, 8, shared_group)
+    assert (sh_gate.bits, sh_gate.group) == (sh_up.bits, sh_up.group)
     return _kernel("moe_in", ["x", "rw", "gw", "gs", "gb", "uw", "us", "ub", "sw", "ss", "sb"],
                    ["logits", "sh", "sgt"], _MOE_IN)(
-        inputs=[x, router_w, *sh_gate, *sh_up, *sh_sgate],
-        template=[("NT", T), ("D", D), ("E", E), ("SH", SH), ("GSS", shared_group), ("NSG", 2)],
+        inputs=[x, router_w, *sh_gate[:3], *sh_up[:3], *sh_sgate[:3]],
+        template=[("NT", T), ("D", D), ("E", E), ("SH", SH), ("BS", sh_gate.bits), ("GSS", sh_gate.group),
+                  ("NSG", 2)],
         output_shapes=[(T, E), (T, SH), (T,)], output_dtypes=[mx.float32] * 3,
         **_grid(E // 4 + SH // 2 + 1))
 
@@ -542,7 +584,7 @@ def moe_expert_in(x, idx, ex_gate, ex_up):
     K = idx.shape[1]
     HID = ex_gate[0].shape[1]
     (hid,) = _kernel("moe_expert_in", ["x", "idx", "gw", "gs", "gb", "uw", "us", "ub"], ["hid"], _MOE_EXPERT_IN)(
-        inputs=[x, idx, *ex_gate, *ex_up],
+        inputs=[x, idx, *ex_gate[:3], *ex_up[:3]],
         template=[("NT", T), ("D", D), ("K", K), ("HID", HID), ("NSG", 2)],
         output_shapes=[(T, K, HID)], output_dtypes=[mx.float32], **_grid(T * K * HID // 2))
     return hid
@@ -595,15 +637,16 @@ _MOE_OUT = _IDS + """
 #pragma unroll
         for (int r = 0; r < R; r++) {
             const int row = n0 + r;
-            const device uint32_t* p = sdw + row * (SH / 4) + lane * (V / 4);
+            const device uint32_t* rowp = sdw + size_t(row) * (SH * BS / 32);
             float sc = float(sds[row * (SH / GSS) + g]);
             float bi = float(sdb[row * (SH / GSS) + g]);
             float d = 0.0f;
 #pragma unroll
-            for (int j = 0; j < V / 4; j++) {
-                uint32_t qw = p[j];
+            for (int j = 0; j < V / 8; j++) {
+                float wq[8];
+                q4_unpack8<BS>(rowp, lane * V + j * 8, wq);
 #pragma unroll
-                for (int i = 0; i < 4; i++) d = fma(sv[4 * j + i], float((qw >> (8 * i)) & 0xffu), d);
+                for (int i = 0; i < 8; i++) d = fma(sv[8 * j + i], wq[i], d);
             }
             acc[t][r] += sg_t * (sc * d + bi * ssum);
         }
@@ -637,11 +680,12 @@ def moe_out(hid, wts, idx, sh, sgt, ex_down, sh_down, h, aux, *, shared_group: i
     D = KD // hc
     SH = sh.shape[1]
     assert HID == 512 and SH == 512
+    sh_down = _qw(sh_down, 8, shared_group)
     (hn,) = _kernel("moe_out", ["hid", "wts", "idx", "sh", "sgt", "dw", "ds", "db", "sdw", "sds", "sdb", "h", "aux"],
                     ["hn"], _MOE_OUT)(
-        inputs=[hid, wts, idx, sh, sgt, *ex_down, *sh_down, h, aux],
+        inputs=[hid, wts, idx, sh, sgt, *ex_down[:3], *sh_down[:3], h, aux],
         template=[("T", h.dtype), ("NT", T), ("D", D), ("K", K), ("HID", HID), ("SH", SH),
-                  ("GSS", shared_group), ("HC", hc), ("LR", lowrank), ("AUXW", aux.shape[1]), ("NSG", 2)],
+                  ("BS", sh_down.bits), ("GSS", sh_down.group), ("HC", hc), ("LR", lowrank), ("AUXW", aux.shape[1]), ("NSG", 2)],
         output_shapes=[(T, KD)], output_dtypes=[h.dtype], **_grid(D // 4))
     return hn
 
@@ -807,7 +851,7 @@ def moe_expert_in_u(x, ulist, umap, ex_gate, ex_up, top_k: int = 8):
     HID = ex_gate[0].shape[1]
     (hid,) = _kernel("moe_expert_in_u", ["x", "ulist", "umap", "gw", "gs", "gb", "uw", "us", "ub"], ["hid"],
                      _MOE_EXPERT_IN_U)(
-        inputs=[x, ulist, umap, *ex_gate, *ex_up],
+        inputs=[x, ulist, umap, *ex_gate[:3], *ex_up[:3]],
         template=[("NT", T), ("D", D), ("K", top_k), ("HID", HID), ("NSG", 2)],
         output_shapes=[(T, top_k, HID)], output_dtypes=[mx.float32], **_grid(T * top_k * HID // 2))
     return hid
@@ -859,7 +903,7 @@ def _gdn_in_source(eps_norm: float, inv_scale: float, replay: bool) -> str:
     if (!idle) {{
         for (int blk = 0; blk < D / BLOCK; blk++) {{
             const int kk = blk * BLOCK + int(lane) * V;
-            const int grp = kk / 64;
+            const int grp = ab ? kk / 64 : kk / GQ;
             float xv[NT][V];
             float xs[NT];
 #pragma unroll
@@ -873,17 +917,12 @@ def _gdn_in_source(eps_norm: float, inv_scale: float, replay: bool) -> str:
             }}
 #pragma unroll
             for (int r = 0; r < R; r++) {{
-                const device uint32_t* p = wp + size_t(row0 + r) * (D / 4) + kk / 4;
-                uint32_t q0 = p[0];
-                uint32_t q1 = p[1];
                 float wq[V];
-#pragma unroll
-                for (int i = 0; i < 4; i++) {{
-                    wq[i] = float((q0 >> (8 * i)) & 0xffu);
-                    wq[4 + i] = float((q1 >> (8 * i)) & 0xffu);
-                }}
-                float sc = float(sp[(row0 + r) * (D / 64) + grp]);
-                float bi = float(bp[(row0 + r) * (D / 64) + grp]);
+                if (ab) q4_unpack8<8>(wp + size_t(row0 + r) * (D / 4), kk, wq);     // a / b stay 8-bit group 64
+                else q4_unpack8<BQ>(wp + size_t(row0 + r) * (D * BQ / 32), kk, wq);
+                const int ng = ab ? D / 64 : D / GQ;
+                float sc = float(sp[(row0 + r) * ng + grp]);
+                float bi = float(bp[(row0 + r) * ng + grp]);
 #pragma unroll
                 for (int t = 0; t < NT; t++) {{
                     float d = 0.0f;
@@ -989,7 +1028,7 @@ def gdn_in(x, qkv_w, a_w, b_w, conv_state, convw, A_log, dt_bias, *, n_k: int = 
            dk: int = 128, replay=None):
     """The gated-delta layer up to the recurrence, from the mixed input ``x`` [T, d].
 
-    One pass computes the qkv projection (8-bit group 64), the conv over time
+    One pass computes the qkv projection (``QW``; a / b are 8-bit group 64), the conv over time
     + silu, the q/k L2 norm (threadgroup = one head), and g / beta from the a /
     b projections. Returns ``q, k, v, g, beta`` as ``gdn_mid`` does, the new
     conv window [1, ks - 1, conv_dim] and the raw projection [T, conv_dim]
@@ -1006,12 +1045,14 @@ def gdn_in(x, qkv_w, a_w, b_w, conv_state, convw, A_log, dt_bias, *, n_k: int = 
     assert dk == 128 and n_v == 32 and CD == (2 * n_k + n_v) * dk
     inv = dk ** -0.5
     dt = x.dtype
-    ins = [x, *qkv_w, *a_w, *b_w, conv_state, convw, A_log, dt_bias]
+    qkv_w = _qw(qkv_w)
+    ins = [x, *qkv_w[:3], *a_w[:3], *b_w[:3], conv_state, convw, A_log, dt_bias]
     names = ["x", "w", "scales", "biases", "aw", "as_", "ab_", "bw", "bs", "bb", "conv_state", "convw", "A_log", "dt_bias"]
     outs = ["q", "k", "v", "g", "beta", "conv_new", "qkv"]
     shapes = [(1, T, n_k, dk), (1, T, n_k, dk), (1, T, n_v, dk), (1, T, n_v), (1, T, n_v), (1, ks - 1, CD), (T, CD)]
     dtypes = [dt, dt, dt, mx.float32, dt, dt, dt]
-    tmpl = [("T", dt), ("NT", T), ("D", D), ("CD", CD), ("KS", ks), ("HK", n_k), ("HV", n_v)]
+    tmpl = [("T", dt), ("NT", T), ("D", D), ("CD", CD), ("KS", ks), ("HK", n_k), ("HV", n_v),
+            ("BQ", qkv_w.bits), ("GQ", qkv_w.group)]
     if replay is not None:
         ins += list(replay)
         names += ["pqkv", "nk"]
@@ -1180,7 +1221,7 @@ _GDN_OUT = _IDS + """
         for (int r = 0; r < R; r++) red[t][r] = 0.0f;
     for (int blk = 0; blk < KU / BLOCK; blk++) {
         const int k = blk * BLOCK + int(lane) * V;
-        const int g = k / 64;
+        const int g = k / GO;
         float xv[NT][V];
         float xs[NT];
 #pragma unroll
@@ -1194,10 +1235,10 @@ _GDN_OUT = _IDS + """
         }
 #pragma unroll
         for (int r = 0; r < R; r++) {
-            const device uint32_t* p = w + size_t(n0 + r) * (KU / 4) + k / 4;
-            float sc = float(scales[(n0 + r) * (KU / 64) + g]);
-            float bi = float(biases[(n0 + r) * (KU / 64) + g]);
-""" + _Q8.replace("\n                ", "\n            ") + """
+            float sc = float(scales[(n0 + r) * (KU / GO) + g]);
+            float bi = float(biases[(n0 + r) * (KU / GO) + g]);
+            float wq[8];
+            q4_unpack8<BO>(w + size_t(n0 + r) * (KU * BO / 32), k, wq);
 #pragma unroll
             for (int t = 0; t < NT; t++) {
                 float d = 0.0f;
@@ -1225,12 +1266,252 @@ _GDN_OUT = _IDS + """
 
 
 def gdn_out(u, out_w, h, aux, *, lowrank: int = 256, hc: int = 4):
-    """``out_proj`` (8-bit group 64) and the residual inject: ``h + (W u) * inject``."""
+    """``out_proj`` and the residual inject: ``h + (W u) * inject``."""
     T, KU = u.shape[-2:]
     KD = h.shape[1]
+    out_w = _qw(out_w)
     (hn,) = _kernel("gdn_out", ["u", "w", "scales", "biases", "h", "aux"], ["hn"], _GDN_OUT)(
-        inputs=[u, *out_w, h, aux],
+        inputs=[u, *out_w[:3], h, aux],
         template=[("T", h.dtype), ("NT", T), ("KU", KU), ("D", KD // hc), ("HC", hc), ("LR", lowrank),
-                  ("AUXW", aux.shape[1]), ("NSG", 2)],
+                  ("AUXW", aux.shape[1]), ("NSG", 2), ("BO", out_w.bits), ("GO", out_w.group)],
+        output_shapes=[(T, KD)], output_dtypes=[h.dtype], **_grid(KD // hc // 4))
+    return hn
+
+
+# -------------------------------------------------------------------- attention
+def _att_in_source(eps: float, log_base: float) -> str:
+    return f"""
+    constexpr float EPS = {eps!r}f;
+    constexpr float LOGB = {log_base!r}f;       // log(rope base)
+    constexpr int V = 8;
+    constexpr int BLOCK = 32 * V;
+    constexpr int R = 8;                  // weight rows per simdgroup
+    constexpr int HD = 256;               // head dim = rows per threadgroup (32 simdgroups)
+    constexpr int NQ = 2 * NH;            // q_proj threadgroups: q and gate of each head
+    constexpr int ROT = RD / 2;           // rope rotates (e, e + ROT) for e < ROT
+    const uint lane = thread_index_in_simdgroup;
+    const uint sgi = simdgroup_index_in_threadgroup;
+    const int tg = threadgroup_position_in_grid.y;
+    // kind: 0 q, 1 output gate, 2 k, 3 v, 4 indexer key
+    const int kind = tg < NQ ? (tg & 1) : tg < NQ + NKV ? 2 : tg < NQ + 2 * NKV ? 3 : 4;
+    const int hd = kind < 2 ? tg / 2 : kind == 2 ? tg - NQ : kind == 3 ? tg - NQ - NKV : 0;
+    const int e0 = int(sgi) * R;          // position inside the head / group of rows
+    // row of the matrix: q_proj holds [q (HD), gate (HD)] per head; the indexer key is the last IK rows
+    const int row0 = kind < 2 ? tg * HD + e0 : kind == 4 ? IQ + e0 : hd * HD + e0;
+    const bool idle = kind == 4 && e0 >= IK;
+    const device uint32_t* wp = kind < 2 ? qw : kind == 2 ? kw : kind == 3 ? vw : iw;
+    const device T* sp = kind < 2 ? qs : kind == 2 ? ks : kind == 3 ? vs : is_;
+    const device T* bp = kind < 2 ? qb : kind == 2 ? kb : kind == 3 ? vb : ib;
+
+    // The 8 rows in two passes of 4: 8 rows' accumulators for every token at
+    // once made the kernel ~25% slower per byte than the 4-row kernels.
+    constexpr int RP = 4;
+    float pv[NT][R];
+    for (int pass = 0; pass < R / RP; pass++) {{
+        float red[NT][RP];
+#pragma unroll
+        for (int t = 0; t < NT; t++)
+#pragma unroll
+            for (int r = 0; r < RP; r++) red[t][r] = 0.0f;
+        if (!idle) {{
+            const int rbase = row0 + pass * RP;
+            for (int blk = 0; blk < D / BLOCK; blk++) {{
+                const int kk = blk * BLOCK + int(lane) * V;
+                const int grp = kk / GA;
+                float xv[NT][V];
+                float xs[NT];
+#pragma unroll
+                for (int t = 0; t < NT; t++) {{
+                    xs[t] = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < V; i++) {{
+                        xv[t][i] = float(x[t * D + kk + i]);
+                        xs[t] += xv[t][i];
+                    }}
+                }}
+#pragma unroll
+                for (int r = 0; r < RP; r++) {{
+                    float wq[V];
+                    q4_unpack8<BA>(wp + size_t(rbase + r) * (D * BA / 32), kk, wq);
+                    float sc = float(sp[(rbase + r) * (D / GA) + grp]);
+                    float bi = float(bp[(rbase + r) * (D / GA) + grp]);
+#pragma unroll
+                    for (int t = 0; t < NT; t++) {{
+                        float d = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < V; i++) d = fma(xv[t][i], wq[i], d);
+                        red[t][r] += sc * d + bi * xs[t];
+                    }}
+                }}
+            }}
+        }}
+        // the projections as a separate matvec would store them
+#pragma unroll
+        for (int t = 0; t < NT; t++)
+#pragma unroll
+            for (int r = 0; r < RP; r++) pv[t][pass * RP + r] = float(static_cast<T>(simd_sum(red[t][r])));
+    }}
+
+    if (kind == 1 || kind >= 3) {{
+        if (lane == 0 && !idle) {{
+#pragma unroll
+            for (int t = 0; t < NT; t++) {{
+#pragma unroll
+                for (int r = 0; r < R; r++) {{
+                    const int e = e0 + r;
+                    if (kind == 1) sg[t * NH * HD + hd * HD + e] = q4_sigmoid(pv[t][r]);
+                    else if (kind == 3) v[(hd * NT + t) * HD + e] = static_cast<T>(pv[t][r]);
+                    else ik[t * IK + e] = static_cast<T>(pv[t][r]);
+                }}
+            }}
+        }}
+        return;
+    }}
+
+    // q / k: RMS norm over the head, then RoPE on the first RD features
+    threadgroup float vals[NT][HD];
+    threadgroup float ssq[NT][HD / R];
+    if (lane == 0) {{
+#pragma unroll
+        for (int t = 0; t < NT; t++) {{
+            float sq = 0.0f;
+#pragma unroll
+            for (int r = 0; r < R; r++) {{
+                vals[t][e0 + r] = pv[t][r];
+                sq = fma(pv[t][r], pv[t][r], sq);
+            }}
+            ssq[t][sgi] = sq;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane != 0) return;
+    const float pos0 = float(off[0]);
+#pragma unroll
+    for (int t = 0; t < NT; t++) {{
+        float tot = 0.0f;
+        for (int i = 0; i < HD / R; i++) tot += ssq[t][i];
+        const float rn = metal::precise::rsqrt(tot / float(HD) + EPS);
+#pragma unroll
+        for (int r = 0; r < R; r++) {{
+            const int e = e0 + r;
+            float y = vals[t][e] * rn * float(kind == 0 ? qn[e] : kn[e]);
+            if (e < RD) {{
+                const int pe = e < ROT ? e + ROT : e - ROT;
+                const float yp = vals[t][pe] * rn * float(kind == 0 ? qn[pe] : kn[pe]);
+                const float theta = (pos0 + float(t)) * metal::precise::exp(-float(e % ROT) * (LOGB / float(ROT)));
+                const float c = metal::precise::cos(theta);
+                const float s = metal::precise::sin(theta);
+                y = e < ROT ? y * c - yp * s : yp * s + y * c;
+            }}
+            if (kind == 0) q[(hd * NT + t) * HD + e] = static_cast<T>(y);
+            else k[(hd * NT + t) * HD + e] = static_cast<T>(y);
+        }}
+    }}
+"""
+
+
+def att_in(x, q_w, k_w, v_w, i_w, q_norm, k_norm, offset, *, n_heads: int = 16, n_kv: int = 2,
+           head_dim: int = 256, rope_dims: int = 64, rope_base: float = 10000.0, eps: float = 1e-6,
+           index_key_dim: int = 128):
+    """The projections of a ``qwen4_exp`` attention layer for ``x`` [T, d].
+
+    q_proj ([q, output gate] per head), k_proj, v_proj and the key rows of the
+    indexer projection in one pass, with the q / k RMS norms and RoPE at
+    positions ``offset + t`` (``offset``: uint32 [1]). All four matrices share
+    one format. Returns ``q`` [1, n_heads, T, head_dim], ``sg`` = sigmoid(gate)
+    [T, n_heads * head_dim] f32, ``k``, ``v`` [1, n_kv, T, head_dim] and the raw
+    indexer key ``ik`` [1, T, index_key_dim].
+    """
+    import math
+
+    T, D = x.shape
+    q_w, k_w, v_w, i_w = _qw(q_w), _qw(k_w), _qw(v_w), _qw(i_w)
+    fmt = (q_w.bits, q_w.group)
+    assert all((m.bits, m.group) == fmt for m in (k_w, v_w, i_w)) and head_dim == 256
+    assert q_w.w.shape[0] == 2 * n_heads * head_dim and k_w.w.shape[0] == n_kv * head_dim
+    iq = i_w.w.shape[0] - index_key_dim
+    n_tg = 2 * n_heads + 2 * n_kv + (index_key_dim + 255) // 256
+    dt = x.dtype
+    return _kernel("att_in", ["x", "qw", "qs", "qb", "kw", "ks", "kb", "vw", "vs", "vb", "iw", "is_", "ib",
+                              "qn", "kn", "off"], ["q", "sg", "k", "v", "ik"],
+                   _att_in_source(eps, math.log(rope_base)))(
+        inputs=[x, *q_w[:3], *k_w[:3], *v_w[:3], *i_w[:3], q_norm, k_norm, offset],
+        template=[("T", dt), ("NT", T), ("D", D), ("NH", n_heads), ("NKV", n_kv), ("RD", rope_dims),
+                  ("IQ", iq), ("IK", index_key_dim), ("BA", fmt[0]), ("GA", fmt[1])],
+        grid=(32, 32 * n_tg, 1), threadgroup=(32, 32, 1),
+        output_shapes=[(1, n_heads, T, head_dim), (T, n_heads * head_dim), (1, n_kv, T, head_dim),
+                       (1, n_kv, T, head_dim), (1, T, index_key_dim)],
+        output_dtypes=[dt, mx.float32, dt, dt, dt])
+
+
+_ATT_OUT = _IDS + """
+    constexpr int V = 8;
+    constexpr int BLOCK = 32 * V;         // = head dim: block b is head b
+    constexpr int R = 4;
+    const int n0 = sg * R;
+    if (n0 >= D) return;
+    float red[NT][R];
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+#pragma unroll
+        for (int r = 0; r < R; r++) red[t][r] = 0.0f;
+    for (int blk = 0; blk < KU / BLOCK; blk++) {
+        const int k = blk * BLOCK + int(lane) * V;
+        const int g = k / GO;
+        float xv[NT][V];
+        float xs[NT];
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            xs[t] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < V; i++) {
+                // attention output [heads, T, head_dim] times sigmoid(gate) [T, heads * head_dim]
+                xv[t][i] = float(a[(blk * NT + t) * BLOCK + lane * V + i]) * gate[t * KU + k + i];
+                xs[t] += xv[t][i];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            float sc = float(scales[(n0 + r) * (KU / GO) + g]);
+            float bi = float(biases[(n0 + r) * (KU / GO) + g]);
+            float wq[8];
+            q4_unpack8<BO>(w + size_t(n0 + r) * (KU * BO / 32), k, wq);
+#pragma unroll
+            for (int t = 0; t < NT; t++) {
+                float d = 0.0f;
+#pragma unroll
+                for (int i = 0; i < V; i++) d = fma(xv[t][i], wq[i], d);
+                red[t][r] += sc * d + bi * xs[t];
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            float o = simd_sum(red[t][r]);
+            if (lane == 0) {
+                const int n = n0 + r;
+#pragma unroll
+                for (int s = 0; s < HC; s++)
+                    hn[(t * HC + s) * D + n] = static_cast<T>(
+                        fma(o, aux[t * AUXW + LR + s], float(h[(t * HC + s) * D + n])));
+            }
+        }
+    }
+"""
+
+
+def att_out(a, gate, o_w, h, aux, *, lowrank: int = 256, hc: int = 4):
+    """``o_proj(a * sigmoid(gate))`` and the residual inject. ``a``: the attention
+    output [1, heads, T, 256] as SDPA returns it; ``gate``: ``att_in``'s ``sg``."""
+    _, H, T, HD = a.shape
+    assert HD == 256
+    KD = h.shape[1]
+    o_w = _qw(o_w)
+    (hn,) = _kernel("att_out", ["a", "gate", "w", "scales", "biases", "h", "aux"], ["hn"], _ATT_OUT)(
+        inputs=[a, gate, *o_w[:3], h, aux],
+        template=[("T", h.dtype), ("NT", T), ("KU", H * HD), ("D", KD // hc), ("HC", hc), ("LR", lowrank),
+                  ("AUXW", aux.shape[1]), ("NSG", 2), ("BO", o_w.bits), ("GO", o_w.group)],
         output_shapes=[(T, KD)], output_dtypes=[h.dtype], **_grid(KD // hc // 4))
     return hn
