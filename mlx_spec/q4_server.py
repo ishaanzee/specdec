@@ -598,6 +598,8 @@ def add_args(p: argparse.ArgumentParser):
                    "see notes/qwen4.md)")
     p.add_argument("--k", type=int, default=2, help="MTP drafts per round (0: plain decoding)")
     p.add_argument("--conf", type=float, default=0.35, help="draft confidence gate")
+    p.add_argument("--mtp-head", default="auto", help='replacement MTP head tensors (scripts/q4_fetch_head.py); '
+                   '"auto": models/mtp-heads/qwen4-chaintuned-v3.safetensors when present, "stock": the checkpoint\'s')
     p.add_argument("--vocab", type=int, default=65536, help="rows of the draft head")
     p.add_argument("--snapshots", type=int, default=6, help="prompt-cache snapshots kept per slot (~65 MB each)")
     p.add_argument("--slots", type=int, default=2, help="conversations cached at once (KV cache ~25 KB per token each)")
@@ -621,7 +623,8 @@ def build_engine(a) -> Q4Engine:
     model, config, store, raw = qwen4.load(a.model)
     mx.set_cache_limit(CACHE_LIMIT)
     spec = qwen4.Q4Spec(model)
-    head = qwen4.load_mtp_head(spec, raw)
+    head = qwen4.load_mtp_head(spec, raw, tuned=a.mtp_head)
+    print(f"[serve] MTP head: {head.tuned or 'the checkpoint\'s own'}", file=sys.stderr, flush=True)
     if a.dense:
         saved = qwen4.requantize(model, a.dense, head)
         print(f"[serve] requantized {a.dense}: {saved / 1e6:.0f} MB fewer weight bytes", file=sys.stderr, flush=True)

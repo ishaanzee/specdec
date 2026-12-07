@@ -234,6 +234,7 @@ opencode -m qwen4-local/qwen4                            # provider "qwen4-local
 OLLAMA_HOST=127.0.0.1:8082 ollama run qwen4              # the ollama CLI as a client of this server
 .venv/bin/python tests/smoke_q4_server.py                # against the running server
 .venv/bin/python tests/long_q4_server.py                 # 6k / 20k / 60k-token prompts (a few minutes)
+.venv/bin/python scripts/q4_fetch_head.py                # chain-tuned MTP head (80 MB download, +7% decode)
 ```
 
 It keeps two conversations cached (the 30 gated-delta states are snapshotted at

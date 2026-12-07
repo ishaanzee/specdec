@@ -407,6 +407,61 @@ positions each, mixed pass sizes: top-1 agreement with the stock path 95.8% /
 path against itself with another pass size: 95.4% / 97.5%, KL 0.009 / 0.006.
 `Q4_SPARSE=0` switches back to mlx-lm's attention for comparisons.
 
+## Draft head: headroom and a published chain-tuned head (2026-12-07)
+
+Diagnostic (scratch `headroom.py`): teacher-forced over 6 prompts x 300 tokens
+of the model's own greedy text, where does the main model's token rank in the
+head's prediction, at depth 1 and at later depths given that the earlier drafts
+were right; ranks over the full output layer.
+
+| top-1 at draft depth | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| checkpoint's head | 84.3% | 50.3% | 24.4% | 16.5% |
+| chain-tuned head | 83.3% | 72.3% | 62.8% | 58.0% |
+| checkpoint's head where the main model is >= 0.9 sure | 96.4% | 63.2% | 31.2% | 21.2% |
+| chain-tuned head, same positions | 95.8% | 88.7% | 79.3% | 73.3% |
+
+- Depth 1 is near its ceiling: its misses are where the main model is unsure
+  (only 2.3% of positions are misses with the main model >= 0.9 sure). The
+  stock head's weakness is the chained steps: at depth 2 it misses 24% of
+  positions where the main model is >= 0.9 sure. By task, depth 1: code 96%,
+  math 95%, edit 91%, explain 87%, summary 72%, prose 64%.
+- Others had found and fixed the same thing. The head here is
+  zjj1993/Qwen4-35B-A3B-oQ4e-mtp-ChainTuned (v3, Apache-2.0; code in
+  zengjiajun0623/qwen4-mtp-chaintune): self-distilled on ~3K prompts, trained on
+  K chained steps with the experts frozen, so only 57 MB of `mtp.*` tensors
+  differ from the oQ4e checkpoint ours derives from. `scripts/q4_fetch_head.py`
+  reads just those tensors out of the remote shards (range requests) into
+  `models/mtp-heads/qwen4-chaintuned-v3.safetensors`; `qwen4.load_mtp_head`
+  puts them over the checkpoint's when the file exists (`--mtp-head stock` in
+  the server keeps the checkpoint's). It was trained against the original
+  trunk, ours is abliterated and requantized at 6 bits; the table above is on
+  ours, so the mismatch is small.
+- Generation, 4 prompts x 240 tokens, heads alternating in one process, best
+  of 2 (tok/s mean; prose / explain / code / edit):
+
+| head, drafts, gate | mean | by prompt | tokens per round |
+|---|---|---|---|
+| checkpoint's, k=2, 0.35 | 49.2 | 40.5 / 48.0 / 54.3 / 54.1 | 1.69 / 2.09 / 2.45 / 2.42 |
+| chain-tuned, k=2, 0.35 (default now) | 52.9 | 42.4 / 52.6 / 59.3 / 57.2 | 1.76 / 2.33 / 2.76 / 2.64 |
+| chain-tuned, k=3, 0.6 | 52.0 | 39.2 / 52.8 / 59.4 / 56.4 | 1.62 / 2.53 / 3.12 / 2.79 |
+| chain-tuned, k=4, 0.7 | 52.9 | 41.4 / 52.0 / 61.0 / 57.1 | 1.71 / 2.50 / 3.29 / 2.96 |
+| checkpoint's, k=3, 0.35 | 46.4 | 37.6 / 43.5 / 51.1 / 53.2 | (earlier run) |
+
+  +7.5% at k=2 with the same text on all four prompts. Deeper drafts raise the
+  tokens per round (code 2.76 -> 3.29) but not the speed: a verify row costs
+  ~7.3 ms here and a head step ~4 ms, so a third draft has to be right well
+  over half the time. Machines with faster rows gain from depth 3-4 (the
+  author reports +6 / +13% at T=1 on an M5 Ultra, others +19-27% at depth 3).
+- Other leads from the same search, not tried: a clustered output layer for
+  the draft steps (FlashHead: k-means over the output rows, score centroids
+  first; +3-7% reported for this model at 3 drafts, our draft logits are 0.9 ms
+  of a ~4 ms step); prompt-lookup drafts in the server for copy-heavy agent
+  turns (1.6x reported on coding-agent turns elsewhere; `Q4LookupMTP` exists
+  for chat only); the deduplicating expert kernel may lose to the per-row one
+  below ~5 rows per pass (arXiv 2610.34440; ours dedups from 2 rows); training
+  further on this trunk from the tuned head (FastMTP recipe).
+
 ## Kernel plan as written before the work (2026-12-04)
 
 Measured T=1 block times (40 layers, isolated): MoE 12 ms (floor 7.6), attention

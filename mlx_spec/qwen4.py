@@ -736,7 +736,24 @@ class Q4MTPHead(nn.Module):
         return self._fast_mix(multi)[None], multi[None]
 
 
-def load_mtp_head(spec: Q4Spec, raw: dict, fold: bool = True) -> Q4MTPHead:
+# A fine-tuned head: a safetensors file of replacement ``mtp.*`` tensors with the
+# checkpoint's names, shapes and quantization (``scripts/q4_fetch_head.py`` gets
+# the chain-tuned one of zjj1993/Qwen4-35B-A3B-oQ4e-mtp-ChainTuned: second draft
+# right 72% of the time instead of 50%, notes/qwen4.md).
+TUNED_HEAD = Path(__file__).resolve().parent.parent / "models" / "mtp-heads" / "qwen4-chaintuned-v3.safetensors"
+
+
+def load_mtp_head(spec: Q4Spec, raw: dict, fold: bool = True, tuned="auto") -> Q4MTPHead:
+    """``tuned``: a file of replacement head tensors; "auto": ``TUNED_HEAD`` when it
+    exists; None / "" / "stock": the checkpoint's own head. The file used (or
+    None) is left in ``head.tuned``."""
+    tuned = (TUNED_HEAD if TUNED_HEAD.exists() else None) if tuned == "auto" else (tuned if tuned not in ("", "stock") else None)
+    if tuned:
+        new = mx.load(str(tuned))
+        bad = [k for k, v in new.items() if k not in raw or raw[k].shape != v.shape or raw[k].dtype != v.dtype]
+        if bad:
+            raise ValueError(f"{tuned}: {len(bad)} tensors do not match the checkpoint's MTP head, e.g. {bad[0]}")
+        raw = {**raw, **new}
     w = {k[len("mtp."):]: v for k, v in raw.items()}
     # same transforms as the main model's sanitize for these names
     for p in [k[: -len(".block_inject_weight.weight")] for k in w if k.endswith("block_inject_weight.weight")]:
@@ -763,6 +780,7 @@ def load_mtp_head(spec: Q4Spec, raw: dict, fold: bool = True) -> Q4MTPHead:
     head.eval()
     mx.eval(head.parameters())
     head.folded = fold
+    head.tuned = str(tuned) if tuned else None
     return head
 
 
