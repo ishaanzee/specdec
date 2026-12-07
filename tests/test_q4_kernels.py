@@ -309,6 +309,16 @@ def test_attention(T, fmt):
     assert rel(sg, mx.sigmoid(rgate).reshape(T, -1)) < 2e-2          # through a bf16 gate that may round differently
     assert rel(ik, (xf @ i_f.T)[:, 4 * IKD:][None]) < BF_TOL
 
+    # with the indexer queries: the same projections, plus the queries normed and rotated like q
+    inw = bf(1 + 0.1 * mx.random.normal((IKD,)))
+    *same, iq = K.att_in(x, q_w, k_w, v_w, i_w, qn, kn, mx.array([off], mx.uint32), rope_base=1e6, iq_norm=inw)
+    for got, want in zip(same, (q, sg, k, v, ik)):
+        assert mx.array_equal(got, want)
+    pi = (xf @ i_f.T)[:, :4 * IKD].astype(BF).astype(mx.float32).reshape(T, 4, IKD)
+    ri = rope(norm(pi, inw).astype(BF).astype(mx.float32).transpose(1, 0, 2)[None], offset=off)[0]   # [4, T, IKD]
+    assert iq.shape == (4, T, IKD) and iq.dtype == mx.float32 and rel(iq, ri) < 2 * BF_TOL
+    assert mx.array_equal(iq, iq.astype(BF).astype(mx.float32))      # stored as mlx-lm would
+
     a = bf(mx.random.normal((1, NH, T, HD)))
     h = bf(mx.random.normal((T, HC * D)))
     aux = mx.random.uniform(0.5, 1.5, (T, 264))
@@ -317,6 +327,80 @@ def test_attention(T, fmt):
     o = xo @ o_f.T
     ref = (h.astype(mx.float32).reshape(T, HC, D) + o[:, None] * aux[:, LR:LR + HC][..., None]).reshape(T, -1)
     assert rel(hn, ref) < BF_TOL
+
+
+# ------------------------------------------------- sparse attention (indexer)
+def ref_select(sc, off0, T, topk, r, W):
+    """Numpy reference of idx_select: per query the topk best complete blocks
+    (ties: the earlier block) in position order, then its own block."""
+    import numpy as np
+
+    out = np.full((T, W), -1, np.int64)
+    for t in range(T):
+        p = off0 + t
+        nc = (p + 1) // r
+        k = min(topk, nc)
+        key = np.where(sc[t, :nc] > 0, sc[t, :nc], 0).astype(np.float32).view(np.uint32).astype(np.int64)
+        picks = np.sort(np.lexsort((np.arange(nc), -key))[:k])
+        out[t, : k * r] = (picks[:, None] * r + np.arange(r)).reshape(-1)
+        own = nc * r + np.arange(r)
+        out[t, topk * r: (topk + 1) * r] = np.where(own <= p, own, -1)
+    return out
+
+
+@pytest.mark.parametrize("N,T,rows,zeros", [
+    (2046, 3, 4096, 0.0),      # the first query has fewer complete blocks than picks
+    (2049, 1, 4096, 0.9),      # most scores exactly 0: ties at the cut
+    (5001, 4, 8192, 0.5),
+    (5002, 1, 8192, 0.97),
+    (16000, 3, 16384, 0.0),
+    (40000, 2, 40004, 0.0),    # a buffer that is not a multiple of anything
+    (65530, 6, 65536, 0.3),
+])
+def test_indexer_selection(N, T, rows, zeros):
+    import numpy as np
+
+    NIQ, IK, r = 4, 128, 4
+    rng = np.random.default_rng(N)
+    iq = rng.standard_normal((NIQ, T, IK)).astype(np.float32)
+    bk = rng.standard_normal((1, 1, rows, IK)).astype(np.float32)
+    bk[0, 0, rng.random(rows) < zeros] = 0.0
+    bkm = bf(mx.array(bk))
+    meta = mx.array([N, rows // r, rows], mx.uint32)
+    sc = K.idx_score(mx.array(iq), bkm, meta, ratio=r)
+    sel = K.idx_select(sc, meta, topk=512, ratio=r)
+    nb = (N + T) // r
+    keys = np.array(bkm.astype(mx.float32))[0, 0, r - 1::r][:nb]
+    ref = np.maximum(np.einsum("htd,bd->thb", iq, keys), 0).sum(1)
+    got = np.array(sc)[:, :nb]
+    assert np.abs(got - ref).max() / np.abs(ref).max() < F32_TOL
+    assert sel.shape == (T, 2304) and sel.dtype == mx.int32
+    assert np.array_equal(np.array(sel), ref_select(got, N, T, 512, r, 2304))
+
+
+@pytest.mark.parametrize("impl", ["matrix", "lanes"])
+@pytest.mark.parametrize("N,T,rows", [(2049, 1, 4096), (5000, 3, 8192), (5003, 6, 8192), (30001, 2, 32768)])
+def test_sparse_attention(N, T, rows, impl):
+    import numpy as np
+
+    rng = np.random.default_rng(N)
+    q, keys, vals = (bf(mx.array(rng.standard_normal(sh).astype(np.float32)))
+                     for sh in ((1, 16, T, 256), (1, 2, rows, 256), (1, 2, rows, 256)))
+    meta = mx.array([N, rows // 4, rows], mx.uint32)
+    sel = K.idx_select(mx.array(rng.standard_normal((T, rows // 4)).astype(np.float32)), meta)
+    scale = 0.25                                   # sharper than the model's 1 / 16: a few keys carry the weight
+    a = K.att_sparse(q, keys, vals, sel, meta, scale=scale, impl=impl)
+    assert a.shape == (1, 16, T, 256) and a.dtype == BF
+    qn, kn, vn = (np.array(x.astype(mx.float32)) for x in (q, keys, vals))
+    sn = np.array(sel)
+    ref = np.zeros((16, T, 256), np.float32)
+    for t in range(T):
+        ix = sn[t][sn[t] >= 0]
+        for h in range(16):
+            lg = (kn[0, h // 8, ix] @ qn[0, h, t]) * scale
+            w = np.exp(lg - lg.max())
+            ref[h, t] = (w / w.sum()) @ vn[0, h // 8, ix]
+    assert rel(a[0], mx.array(ref)) < BF_TOL
 
 
 # ------------------------------------------------------------ requantization

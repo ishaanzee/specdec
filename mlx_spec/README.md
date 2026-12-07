@@ -245,7 +245,8 @@ the model stays wired in memory; later macOS may compress it and the next
 request then waits up to a minute.
 
 - `q4_kernels.py`: hand-written Metal kernels for passes of up to 6 rows (mixer,
-  gated-delta layer, MoE, attention projections), 4/5/6/8-bit weights.
+  gated-delta layer, MoE, attention projections, and past 2048 tokens of
+  context the sparse attention's key selection and row reads), 4/5/6/8-bit weights.
 - `q4_fast.py`: wires them per layer; `install(spec)` switches `Q4Spec.forward`
   to them for short passes, prefill stays on mlx-lm's ops.
 - `q4_io.py`: the n-gram table's row reads in C (built with `cc` on first use).

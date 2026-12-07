@@ -327,12 +327,85 @@ server generated 49-52 tok/s at 5-16k and 44-49 tok/s at 52k.
 - What is left in prefill is compute: a chunk is ~3.0 TFLOP (experts 1.03, the
   gated-delta projections 1.03, mixers 0.35, attention 0.46, shared expert 0.13)
   and runs at ~2.9 TFLOPS; a plain fp16 GEMM on this GPU reaches 5.8.
-- What is left in decode at long context: the attention layers past the 2048-token
-  budget run mlx-lm's ops (indexer scores, top-k, gather) instead of `att_in` /
-  `att_out`, +0.33 ms per layer on a 3-row pass (~8%).
+- What was left in decode at long context: the attention layers past the 2048-token
+  budget ran mlx-lm's ops (indexer scores, top-k, gather) instead of `att_in` /
+  `att_out`, +0.33 ms per layer on a 3-row pass (~8%). Done on 2026-12-07, next
+  section.
 - `tests/long_q4_server.py`: documents of 6k / 20k / 60k tokens with a planted
   fact near the start; checks the answer, that reading speed holds with length
   and that the follow-up is cached. `tests/test_q4_io.py`: the C reader.
+
+## Decode past the indexer budget (2026-12-07)
+
+Past 2048 tokens every attention layer picks, per query, the 512 best-scoring
+blocks of 4 keys and attends to those 2052 keys. `q4_fast._Att` now does that
+with three kernels between `att_in` (which also gives the indexer's queries)
+and `att_out`: `idx_score`, `idx_select`, `att_sparse`.
+
+Where the stock path's time went, by removing parts inside whole passes at 16k
+(the instrument that agreed with reality; see below):
+
+| per attention layer, 16k context | T=1 | T=3 |
+|---|---|---|
+| mlx-lm's sparse path, over the dense path at 1.5k | 0.17 ms | 0.25 ms |
+| new: block scores + top-512 | 0.02 ms | 0.02 ms |
+| new: attention over the picks | 0.055 ms | 0.09 ms |
+
+- mlx-lm's `indexed_attention` runs one threadgroup per (query, kv head) over
+  all 2304 picks: 2-6 threadgroups in a decode pass, ~0.23 ms as a step of a
+  pass whatever the context, with most GPU cores idle. (For one query mlx-lm
+  gathers the rows and calls SDPA instead.) `att_sparse` runs mlx-lm's
+  own kernel source with three edits, so that every (query, kv head, 256-pick
+  block) is a threadgroup that returns its part of the softmax, and a small
+  kernel merges the parts: 49 us for one query, ~110 us for three, which is
+  the rate this GPU reads scattered rows at (~110 GB/s; three queries read
+  three sets of rows). A kernel in this repo's own style (a lane per 8 dims) is
+  the fallback if mlx-lm's source changes: 86 / 206 us.
+- Top-512 of up to 16k scores: the scores are >= 0, so their bit patterns sort
+  like the values; one threadgroup of 1024 threads per query does a radix
+  select (11 + 10 + 10 bits, one histogram each, one simdgroup scans it) and
+  then every thread writes the picks of its own chunk of blocks at the slot
+  its predecessors leave. Picks come out in position order; equal scores go to
+  the earlier block.
+- Two measuring mistakes worth remembering. Timing n independent calls in one
+  eval gave 32 us for mlx-lm's kernel that costs 230 us as a step of a pass:
+  independent dispatches overlap on the GPU, dependent ones do not. A chain
+  where each call's output is the next one's input (scratch `klat.py`)
+  reproduced the in-pass cost. And `buffer[0]` on a cache buffer copies it
+  (130 MB per layer at 64k: passes went from 28 to 48 ms); `squeeze(0)` /
+  passing the whole buffer does not.
+
+Whole passes on a quiet GPU, attention caches padded with random rows, min of
+36 (ms; stock = mlx-lm's sparse attention between the same mixer / MoE kernels):
+
+| context | pass | stock | kernels | |
+|---|---|---|---|---|
+| 16k | 1 row | 25.49 | 24.34 | -4.5% |
+| 16k | 3 rows | 38.38 | 36.51 | -4.9% |
+| 16k | MTP head step | 4.22 | 3.98 | -5.7% |
+| 64k | 1 row | 26.90 | 24.88 | -7.5% |
+| 64k | 3 rows | 40.35 | 37.28 | -7.6% |
+| 64k | MTP head step | 4.37 | 4.00 | -8.5% |
+
+A 1-row pass at 1.5k (dense attention) is 23.9 ms and a pass with both the
+selection and the attention removed is 23.5 ms at 16k and at 64k, so what is
+left over the short-context pass is the attention's row reads (0.55 / 0.9 ms
+per pass for 1 / 3 rows) and the selection (0.2 ms at 16k, more at 64k, where
+`idx_score` reads 4 MB of block keys per layer).
+
+Generation through the engine on a cached conversation, the two paths
+alternating in one process (GPU ~40% busy with other apps, so only the ratio
+counts): 41.2 -> 46.5 tok/s at 17k and 38.9 -> 44.2 tok/s at 60k. About half
+of that is the passes (47.6 -> 44.6 and 53.3 -> 50.2 ms per round); the other
+half is that the slightly different numerics happened to produce text with
+more accepted drafts in these runs (77 vs 80 and 72 vs 77 rounds for 160
+tokens), which is chance.
+
+Outputs: teacher-forced on this repo's text from 2040 and 6000 tokens, 240
+positions each, mixed pass sizes: top-1 agreement with the stock path 95.8% /
+97.1%, KL 0.009 / 0.007, NLL 1.6887 vs 1.6955 and 1.3565 vs 1.3601. The stock
+path against itself with another pass size: 95.4% / 97.5%, KL 0.009 / 0.006.
+`Q4_SPARSE=0` switches back to mlx-lm's attention for comparisons.
 
 ## Kernel plan as written before the work (2026-12-04)
 

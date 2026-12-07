@@ -22,6 +22,11 @@ are stored as bf16:
   ``gdn_out``: out projection + residual inject. The ``replay`` variants redo
   the kept tokens of a partly rejected previous pass instead of a separate
   rollback pass over every layer's state.
+* ``att_in``: the q / k / v / indexer projections of an attention layer with
+  their norms and RoPE; ``att_out``: gate, out projection, residual inject.
+  Past the indexer's token budget (2048): ``idx_score`` (scores of all key
+  blocks), ``idx_select`` (each query's top 512 blocks, a radix select) and
+  ``att_sparse`` (attention over the picked rows, split over the GPU).
 
 Design numbers measured on the M3 Pro (18 GPU cores): raw reads reach ~130
 GB/s; a kernel stays memory-bound up to roughly 5-8 lane-operations per weight
@@ -1279,7 +1284,10 @@ def gdn_out(u, out_w, h, aux, *, lowrank: int = 256, hc: int = 4):
 
 
 # -------------------------------------------------------------------- attention
-def _att_in_source(eps: float, log_base: float) -> str:
+def _att_in_source(eps: float, log_base: float, iq: bool = False) -> str:
+    """``iq``: also the indexer queries (kind 5), for contexts past the indexer budget."""
+    # text that only the kernel with indexer queries has
+    Q = (lambda yes, no="": yes) if iq else (lambda yes, no="": no)
     return f"""
     constexpr float EPS = {eps!r}f;
     constexpr float LOGB = {log_base!r}f;       // log(rope base)
@@ -1292,13 +1300,14 @@ def _att_in_source(eps: float, log_base: float) -> str:
     const uint lane = thread_index_in_simdgroup;
     const uint sgi = simdgroup_index_in_threadgroup;
     const int tg = threadgroup_position_in_grid.y;
-    // kind: 0 q, 1 output gate, 2 k, 3 v, 4 indexer key
-    const int kind = tg < NQ ? (tg & 1) : tg < NQ + NKV ? 2 : tg < NQ + 2 * NKV ? 3 : 4;
-    const int hd = kind < 2 ? tg / 2 : kind == 2 ? tg - NQ : kind == 3 ? tg - NQ - NKV : 0;
+    // kind: 0 q, 1 output gate, 2 k, 3 v, 4 indexer key{Q(", 5 indexer queries (HD / IK heads per threadgroup)")}
+    constexpr int NIK = (IK + HD - 1) / HD;   // threadgroups of the indexer key
+    const int kind = tg < NQ ? (tg & 1) : tg < NQ + NKV ? 2 : tg < NQ + 2 * NKV ? 3{Q(" : tg < NQ + 2 * NKV + NIK ? 4 : 5", " : 4")};
+    const int hd = kind < 2 ? tg / 2 : kind == 2 ? tg - NQ : kind == 3 ? tg - NQ - NKV{Q(" : kind == 5 ? tg - NQ - 2 * NKV - NIK", "")} : 0;
     const int e0 = int(sgi) * R;          // position inside the head / group of rows
-    // row of the matrix: q_proj holds [q (HD), gate (HD)] per head; the indexer key is the last IK rows
+    // row of the matrix: q_proj holds [q (HD), gate (HD)] per head; the indexer key is the last IK rows{Q(", its queries the first IQ")}
     const int row0 = kind < 2 ? tg * HD + e0 : kind == 4 ? IQ + e0 : hd * HD + e0;
-    const bool idle = kind == 4 && e0 >= IK;
+    const bool idle = {Q("kind == 5 ? row0 >= IQ : ", "")}kind == 4 && e0 >= IK;
     const device uint32_t* wp = kind < 2 ? qw : kind == 2 ? kw : kind == 3 ? vw : iw;
     const device T* sp = kind < 2 ? qs : kind == 2 ? ks : kind == 3 ? vs : is_;
     const device T* bp = kind < 2 ? qb : kind == 2 ? kb : kind == 3 ? vb : ib;
@@ -1352,7 +1361,7 @@ def _att_in_source(eps: float, log_base: float) -> str:
             for (int r = 0; r < RP; r++) pv[t][pass * RP + r] = float(static_cast<T>(simd_sum(red[t][r])));
     }}
 
-    if (kind == 1 || kind >= 3) {{
+    if (kind == 1 || kind == 3 || kind == 4) {{
         if (lane == 0 && !idle) {{
 #pragma unroll
             for (int t = 0; t < NT; t++) {{
@@ -1368,9 +1377,12 @@ def _att_in_source(eps: float, log_base: float) -> str:
         return;
     }}
 
-    // q / k: RMS norm over the head, then RoPE on the first RD features
+    // q / k{Q(" / indexer queries")}: RMS norm over the head, then RoPE on the first RD features
     threadgroup float vals[NT][HD];
     threadgroup float ssq[NT][HD / R];
+    // the head's features inside the threadgroup: [h0, h0 + NW)
+    const int NW = {Q("kind == 5 ? IK : ", "")}HD;
+    const int h0 = e0 / NW * NW;
     if (lane == 0) {{
 #pragma unroll
         for (int t = 0; t < NT; t++) {{
@@ -1389,21 +1401,24 @@ def _att_in_source(eps: float, log_base: float) -> str:
 #pragma unroll
     for (int t = 0; t < NT; t++) {{
         float tot = 0.0f;
-        for (int i = 0; i < HD / R; i++) tot += ssq[t][i];
-        const float rn = metal::precise::rsqrt(tot / float(HD) + EPS);
+        for (int i = h0 / R; i < (h0 + NW) / R; i++) tot += ssq[t][i];
+        const float rn = metal::precise::rsqrt(tot / float(NW) + EPS);
 #pragma unroll
         for (int r = 0; r < R; r++) {{
-            const int e = e0 + r;
-            float y = vals[t][e] * rn * float(kind == 0 ? qn[e] : kn[e]);
+            const int e = e0 + r - h0;    // feature of the head
+            float y = vals[t][h0 + e] * rn * float(kind == 0 ? qn[e] : {Q("kind == 5 ? in_[e] : ", "")}kn[e]);
+{Q("            if (kind == 5) y = float(static_cast<T>(y));   // mlx-lm stores the norm, then RoPE, as T")}
             if (e < RD) {{
                 const int pe = e < ROT ? e + ROT : e - ROT;
-                const float yp = vals[t][pe] * rn * float(kind == 0 ? qn[pe] : kn[pe]);
+                float yp = vals[t][h0 + pe] * rn * float(kind == 0 ? qn[pe] : {Q("kind == 5 ? in_[pe] : ", "")}kn[pe]);
+{Q("                if (kind == 5) yp = float(static_cast<T>(yp));")}
                 const float theta = (pos0 + float(t)) * metal::precise::exp(-float(e % ROT) * (LOGB / float(ROT)));
                 const float c = metal::precise::cos(theta);
                 const float s = metal::precise::sin(theta);
                 y = e < ROT ? y * c - yp * s : yp * s + y * c;
             }}
             if (kind == 0) q[(hd * NT + t) * HD + e] = static_cast<T>(y);
+{Q("            else if (kind == 5) iq[((hd * (HD / IK) + h0 / IK) * NT + t) * IK + e] = float(static_cast<T>(y));")}
             else k[(hd * NT + t) * HD + e] = static_cast<T>(y);
         }}
     }}
@@ -1412,7 +1427,7 @@ def _att_in_source(eps: float, log_base: float) -> str:
 
 def att_in(x, q_w, k_w, v_w, i_w, q_norm, k_norm, offset, *, n_heads: int = 16, n_kv: int = 2,
            head_dim: int = 256, rope_dims: int = 64, rope_base: float = 10000.0, eps: float = 1e-6,
-           index_key_dim: int = 128):
+           index_key_dim: int = 128, iq_norm=None):
     """The projections of a ``qwen4_exp`` attention layer for ``x`` [T, d].
 
     q_proj ([q, output gate] per head), k_proj, v_proj and the key rows of the
@@ -1421,6 +1436,11 @@ def att_in(x, q_w, k_w, v_w, i_w, q_norm, k_norm, offset, *, n_heads: int = 16, 
     one format. Returns ``q`` [1, n_heads, T, head_dim], ``sg`` = sigmoid(gate)
     [T, n_heads * head_dim] f32, ``k``, ``v`` [1, n_kv, T, head_dim] and the raw
     indexer key ``ik`` [1, T, index_key_dim].
+
+    With ``iq_norm`` (the weight of the indexer's query norm) also the indexer
+    queries ``iq`` [indexer heads, T, index_key_dim] f32: the first rows of the
+    indexer projection, normed and rotated like ``q`` (rounded to the input
+    dtype where mlx-lm stores them, so the block scores match its own closely).
     """
     import math
 
@@ -1432,16 +1452,23 @@ def att_in(x, q_w, k_w, v_w, i_w, q_norm, k_norm, offset, *, n_heads: int = 16, 
     iq = i_w.w.shape[0] - index_key_dim
     n_tg = 2 * n_heads + 2 * n_kv + (index_key_dim + 255) // 256
     dt = x.dtype
-    return _kernel("att_in", ["x", "qw", "qs", "qb", "kw", "ks", "kb", "vw", "vs", "vb", "iw", "is_", "ib",
-                              "qn", "kn", "off"], ["q", "sg", "k", "v", "ik"],
-                   _att_in_source(eps, math.log(rope_base)))(
-        inputs=[x, *q_w[:3], *k_w[:3], *v_w[:3], *i_w[:3], q_norm, k_norm, offset],
+    names = ["x", "qw", "qs", "qb", "kw", "ks", "kb", "vw", "vs", "vb", "iw", "is_", "ib", "qn", "kn", "off"]
+    inputs = [x, *q_w[:3], *k_w[:3], *v_w[:3], *i_w[:3], q_norm, k_norm, offset]
+    outs = ["q", "sg", "k", "v", "ik"]
+    shapes = [(1, n_heads, T, head_dim), (T, n_heads * head_dim), (1, n_kv, T, head_dim),
+              (1, n_kv, T, head_dim), (1, T, index_key_dim)]
+    dtypes = [dt, mx.float32, dt, dt, dt]
+    if iq_norm is not None:
+        assert head_dim % index_key_dim == 0 and iq % index_key_dim == 0
+        n_tg += (iq + head_dim - 1) // head_dim
+        names, inputs, outs = names + ["in_"], inputs + [iq_norm], outs + ["iq"]
+        shapes, dtypes = shapes + [(iq // index_key_dim, T, index_key_dim)], dtypes + [mx.float32]
+    return _kernel("att_in_iq" if iq_norm is not None else "att_in", names, outs,
+                   _att_in_source(eps, math.log(rope_base), iq_norm is not None))(
+        inputs=inputs,
         template=[("T", dt), ("NT", T), ("D", D), ("NH", n_heads), ("NKV", n_kv), ("RD", rope_dims),
                   ("IQ", iq), ("IK", index_key_dim), ("BA", fmt[0]), ("GA", fmt[1])],
-        grid=(32, 32 * n_tg, 1), threadgroup=(32, 32, 1),
-        output_shapes=[(1, n_heads, T, head_dim), (T, n_heads * head_dim), (1, n_kv, T, head_dim),
-                       (1, n_kv, T, head_dim), (1, T, index_key_dim)],
-        output_dtypes=[dt, mx.float32, dt, dt, dt])
+        grid=(32, 32 * n_tg, 1), threadgroup=(32, 32, 1), output_shapes=shapes, output_dtypes=dtypes)
 
 
 _ATT_OUT = _IDS + """
@@ -1515,3 +1542,413 @@ def att_out(a, gate, o_w, h, aux, *, lowrank: int = 256, hc: int = 4):
                   ("AUXW", aux.shape[1]), ("NSG", 2), ("BO", o_w.bits), ("GO", o_w.group)],
         output_shapes=[(T, KD)], output_dtypes=[h.dtype], **_grid(KD // hc // 4))
     return hn
+
+
+# ------------------------------------------------- sparse attention's indexer
+# Past the indexer's token budget every query attends to its TOPK best-scoring
+# blocks of RATIO keys and to its own, incomplete block (mlx-lm ``QSAIndexer``).
+
+_IDX_SCORE = """
+    const uint b = thread_position_in_grid.x;
+    const uint nb = (meta[0] + NT) / RATIO;       // complete blocks in the cache, this pass's rows included
+    if (b >= nb) return;
+    // the block's key sits in the row of its last token
+    const device T* kp = bk + (size_t(b) * RATIO + (RATIO - 1)) * IK;
+    float d[NT][NIQ];
+#pragma unroll
+    for (int t = 0; t < NT; t++)
+#pragma unroll
+        for (int h = 0; h < NIQ; h++) d[t][h] = 0.0f;
+    for (int i = 0; i < IK; i++) {
+        const float kv = float(kp[i]);
+#pragma unroll
+        for (int t = 0; t < NT; t++)
+#pragma unroll
+            for (int h = 0; h < NIQ; h++) d[t][h] = fma(iq[(h * NT + t) * IK + i], kv, d[t][h]);
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < NIQ; h++) s += max(d[t][h], 0.0f);
+        sc[size_t(t) * meta[1] + b] = s;
+    }
+"""
+
+
+def idx_score(iq, block_keys, meta, *, ratio: int = 4):
+    """Block scores of the indexer: ``sum_h relu(iq[h, t] . key[b])`` for every
+    complete block ``b`` (mlx-lm's score without its constant 1 / sqrt(dim)).
+
+    ``iq`` [heads, T, dim] f32 (``att_in``); ``block_keys``: the indexer cache's
+    value buffer [..., rows, dim], the key of block ``b`` in row
+    ``b * ratio + ratio - 1``; ``meta`` uint32 [2] = (cache length in front of
+    this pass, rows // ratio). Returns [T, rows // ratio] f32; columns of blocks
+    that are not complete yet are not written.
+    """
+    NIQ, T, IK = iq.shape
+    nbc = block_keys.shape[-2] // ratio
+    (sc,) = _kernel("idx_score", ["iq", "bk", "meta"], ["sc"], _IDX_SCORE)(
+        inputs=[iq, block_keys, meta],
+        template=[("T", block_keys.dtype), ("NT", T), ("NIQ", NIQ), ("IK", IK), ("RATIO", ratio)],
+        grid=(max(256, -(-nbc // 256) * 256), 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(T, max(nbc, 1))], output_dtypes=[mx.float32])
+    return sc
+
+
+# One threadgroup of TG threads (32 simdgroups) per query. The scores are >= 0,
+# so their bit patterns order like the values: a radix select over the 31 value
+# bits (11 + 10 + 10, one histogram each) finds the K-th largest, then every
+# thread writes the picks of its own contiguous chunk of blocks at the slot its
+# predecessors leave it. Per round the threads only add their few keys to the
+# histogram and one simdgroup scans it, so the kernel's latency is a handful of
+# threadgroup barriers.
+_IDX_SELECT = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint sgi = simdgroup_index_in_threadgroup;
+    const uint i = sgi * 32u + lane;              // thread of the group, in block order
+    const uint t = threadgroup_position_in_grid.y;
+    const uint p = meta[0] + t;                   // the query's position
+    const uint nc = (p + 1u) / RATIO;             // complete blocks in its past (itself included)
+    const uint K = min(uint(TOPK), nc);
+    const device float* s = sc + size_t(t) * meta[1];
+    device int* o = idx + size_t(t) * W;
+    // unused picks, then the query's own block up to itself, then padding
+    for (uint e = K * RATIO + i; e < uint(TOPK * RATIO); e += TG) o[e] = -1;
+    for (uint e = uint(TOPK * RATIO) + i; e < uint(W); e += TG) {
+        const uint tok = nc * RATIO + (e - uint(TOPK * RATIO));
+        o[e] = (e < uint((TOPK + 1) * RATIO) && tok <= p) ? int(tok) : -1;
+    }
+    if (K == 0u) return;
+    const uint ch = (nc + TG - 1u) / TG;
+    const uint b0 = min(i * ch, nc);
+    const uint b1 = min(b0 + ch, nc);
+
+    constexpr uint NBIN = 2048u + 1024u + 1024u;
+    threadgroup atomic_uint hist[NBIN];
+    threadgroup uint sh_tau;
+    threadgroup uint sh_need;
+    threadgroup uint gt[TG / 32];
+    threadgroup uint qt[TG / 32];
+    for (uint j = i; j < NBIN; j += TG) atomic_store_explicit(&hist[j], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tau = 0u;        // the K-th largest key, found from its top bits down
+    uint need = K;        // how many of the keys that share tau's bits so far are picked
+    uint base = 0u;
+    for (uint r = 0u; r < 3u; r++) {
+        const uint bits = r == 0u ? 11u : 10u;
+        const uint shift = r == 0u ? 20u : r == 1u ? 10u : 0u;
+        const uint nbin = 1u << bits;
+        for (uint b = b0; b < b1; b++) {
+            const float v = s[b];
+            const uint key = v > 0.0f ? as_type<uint>(v) : 0u;
+            if (r == 0u || (key >> (shift + bits)) == tau)
+                atomic_fetch_add_explicit(&hist[base + ((key >> shift) & (nbin - 1u))], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi == 0u) {
+            // lane L counts bins [L * per, (L + 1) * per); the lane that holds the need-th key from the top finds its bin
+            const uint per = nbin / 32u;
+            uint c = 0u;
+            for (uint j = 0u; j < per; j++) c += atomic_load_explicit(&hist[base + lane * per + j], memory_order_relaxed);
+            const uint above = simd_sum(c) - simd_prefix_inclusive_sum(c);
+            if (above < need && need <= above + c) {
+                uint acc = above;
+                uint bin = lane * per;
+                for (uint j = per; j > 0u; j--) {
+                    const uint cnt = atomic_load_explicit(&hist[base + lane * per + j - 1u], memory_order_relaxed);
+                    if (acc + cnt >= need) {
+                        bin = lane * per + j - 1u;
+                        break;
+                    }
+                    acc += cnt;
+                }
+                sh_tau = (tau << bits) | bin;
+                sh_need = need - acc;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tau = sh_tau;
+        need = sh_need;
+        base += nbin;
+    }
+    // need of the keys equal to tau are picked: the first ones
+    uint g = 0u;
+    uint q = 0u;
+    for (uint b = b0; b < b1; b++) {
+        const float v = s[b];
+        const uint key = v > 0.0f ? as_type<uint>(v) : 0u;
+        g += uint(key > tau);
+        q += uint(key == tau);
+    }
+    uint slot = simd_prefix_exclusive_sum(g);
+    uint eq = simd_prefix_exclusive_sum(q);
+    const uint gs = simd_sum(g);
+    const uint qs = simd_sum(q);
+    if (lane == 0u) {
+        gt[sgi] = gs;
+        qt[sgi] = qs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0u; j < sgi; j++) {
+        slot += gt[j];
+        eq += qt[j];
+    }
+    slot += min(eq, need);
+    for (uint b = b0; b < b1; b++) {
+        const float v = s[b];
+        const uint key = v > 0.0f ? as_type<uint>(v) : 0u;
+        bool take = key > tau;
+        if (key == tau) {
+            take = eq < need;
+            eq++;
+        }
+        if (take) {
+#pragma unroll
+            for (uint j = 0u; j < uint(RATIO); j++) o[slot * RATIO + j] = int(b * RATIO + j);
+            slot++;
+        }
+    }
+"""
+
+IDX_TG = 1024    # threads of an idx_select threadgroup
+
+
+def idx_select(scores, meta, *, topk: int = 512, ratio: int = 4, pad: int = 256):
+    """The key positions each query attends to, from ``idx_score``'s scores.
+
+    Query ``t`` is at position ``p = meta[0] + t``. Its picks are the ``topk``
+    best of the blocks that lie completely in its past (ties: the earlier
+    block), in position order, ``ratio`` positions each; then the positions of
+    its own incomplete block up to ``p``. Returns int32 [T, W], W = (topk + 1) *
+    ratio rounded up to a multiple of ``pad``; -1 marks no key (fewer than
+    ``topk`` blocks, the rest of the own block, the padding).
+    """
+    T = scores.shape[0]
+    W = -(-(topk + 1) * ratio // pad) * pad
+    (idx,) = _kernel("idx_select", ["sc", "meta"], ["idx"], _IDX_SELECT)(
+        inputs=[scores, meta], template=[("TOPK", topk), ("RATIO", ratio), ("W", W), ("TG", IDX_TG)],
+        grid=(IDX_TG, T, 1), threadgroup=(IDX_TG, 1, 1), output_shapes=[(T, W)], output_dtypes=[mx.int32])
+    return idx
+
+
+# ------------------------------------------- attention over the selected keys
+# mlx-lm's kernel for this (kernels.sparse_attention) runs one threadgroup per
+# (query, kv head) over all picks: right for a prefill chunk of hundreds of
+# queries, but a decode pass has 1-6, and two threadgroups per query leave most
+# of the GPU idle (~0.23 ms per call, whatever the context length). Here every
+# (query, kv head, chunk of picks) is a threadgroup that returns its part of
+# the softmax (max logit, sum of weights, weighted values) and ``att_merge``
+# joins the parts: ~0.05 ms for one query, ~0.115 ms for three, which is the
+# rate the GPU reads scattered rows at (~110 GB/s).
+#
+# Two kernels compute the parts. "matrix" is mlx-lm's own source (its 8x8
+# simdgroup_matrix products) with three edits: the threadgroup also selects one
+# 256-pick block, the block loop covers only that block, and the unnormalised
+# output and the softmax state are written instead of the normalised output.
+# "lanes" is written in this file's style (a lane per 8 dims) and is ~1.8x
+# slower; it is used when mlx-lm's source no longer matches the edits.
+
+_SM_EDITS = [
+    ("  const int tgid = threadgroup_position_in_grid.y;\n",
+     "  const int chunk = threadgroup_position_in_grid.y % (TOPK / BLK);\n"
+     "  const int tgid = threadgroup_position_in_grid.y / (TOPK / BLK);\n"),
+    ("  for (int kb = 0; kb < TOPK; kb += BLK) {\n",
+     "  for (int kb = chunk * BLK; kb < (chunk + 1) * BLK; kb += BLK) {\n"),
+    ("""    const float inv = l[r] > 0 ? 1.f / l[r] : 0.f;
+    device T* orow = out + ((long)(h0 + fm + 8 * r) * L + qi) * R + g * LATW;
+    SMLA_UNROLL for (short c = 0; c < OutTile::kCols; c++) {
+      orow[F::out_col(c, fn)] = static_cast<T>(o.at(r, c) * inv);
+    }
+""", """    const long pr = ((long)(h0 + fm + 8 * r) * L + qi) * (TOPK / BLK) + chunk;
+    device float* orow = out + pr * R + g * LATW;
+    SMLA_UNROLL for (short c = 0; c < OutTile::kCols; c++) {
+      orow[F::out_col(c, fn)] = o.at(r, c);
+    }
+    if (g == 0 && fn == 0) {
+      stat[pr * 2] = m[r];
+      stat[pr * 2 + 1] = l[r];
+    }
+"""),
+]
+_SM = False     # False: not tried; None: mlx-lm's source does not take the edits
+
+
+def _matrix_kernel():
+    global _SM
+    if _SM is not False:
+        return _SM
+    _SM = None
+    try:
+        from mlx_lm.kernels import sparse_attention as SA
+
+        v, src = SA.SIMDGROUP_MATRIX, SA._SOURCE
+        for old, new in _SM_EDITS:
+            if src.count(old) != 1:
+                return None
+            src = src.replace(old, new)
+        pragma = '_Pragma("clang loop unroll_count({})")'
+        src = src.replace("QK_UNROLL", pragma.format(v.qk_unroll)).replace("PV_UNROLL", pragma.format(v.pv_unroll))
+        tag = hashlib.sha1((src + SA._HEADER + v.header).encode()).hexdigest()[:10]
+        _SM = mx.fast.metal_kernel(name=f"q4_att_sparse_matrix_{tag}",
+                                   input_names=["q", "q_pe", "kv", "k_pe", "v", "idx", "scale"],
+                                   output_names=["out", "stat"], header=SA._HEADER + v.header, source=src)
+    except Exception:
+        _SM = None
+    return _SM
+
+
+def _att_sparse_source(scale: float) -> str:
+    return f"""
+    constexpr int HD = 256;               // head dim = threads per threadgroup; CH picks per chunk
+    constexpr int V = 8;
+    constexpr int PL = CH / 32;           // picks per lane in the softmax
+    constexpr float SCALE = {scale!r}f;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sgi = simdgroup_index_in_threadgroup;        // 8 = G simdgroups
+    const uint n = sgi * 32u + lane;
+    const uint tgi = threadgroup_position_in_grid.y;
+    const uint c = tgi % NC;
+    const uint g = (tgi / NC) % NKV;
+    const uint t = tgi / (NC * NKV);
+    const size_t rows = meta[2];
+    const device int* sp = sel + size_t(t) * W + c * CH;
+    const device T* kbase = keys + size_t(g) * rows * HD;
+    const device T* vbase = values + size_t(g) * rows * HD;
+    threadgroup float lg[G][CH];          // logits, then the weights exp(logit - max)
+
+    // Q.K^T: a simdgroup takes one pick at a time, lane L its key dims [8 L, 8 L + 8)
+    float ql[G][V];
+#pragma unroll
+    for (int h = 0; h < G; h++)
+#pragma unroll
+        for (int i = 0; i < V; i++) ql[h][i] = float(q[((g * G + h) * NT + t) * HD + lane * V + i]);
+    for (uint it = 0u; it < uint(CH) / 8u; it++) {{
+        const uint pk = it * 8u + sgi;
+        const int ix = sp[pk];
+        float d[G];
+#pragma unroll
+        for (int h = 0; h < G; h++) d[h] = 0.0f;
+        if (ix >= 0) {{
+            const device T* kp = kbase + size_t(ix) * HD + lane * V;
+#pragma unroll
+            for (int i = 0; i < V; i++) {{
+                const float kv = float(kp[i]);
+#pragma unroll
+                for (int h = 0; h < G; h++) d[h] = fma(ql[h][i], kv, d[h]);
+            }}
+        }}
+#pragma unroll
+        for (int h = 0; h < G; h++) {{
+            const float sm = simd_sum(d[h]);
+            if (lane == 0u) lg[h][pk] = ix >= 0 ? sm * SCALE : -INFINITY;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // softmax of the chunk: simdgroup h takes head h, lane L its picks [PL L, PL L + PL)
+    {{
+        const uint h = sgi;
+        float l8[PL];
+        float top = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < PL; i++) {{
+            l8[i] = lg[h][lane * PL + i];
+            top = max(top, l8[i]);
+        }}
+        const float m = simd_max(top);
+        float sm = 0.0f;
+#pragma unroll
+        for (int i = 0; i < PL; i++) {{
+            const float w = l8[i] > -INFINITY ? metal::precise::exp(l8[i] - m) : 0.0f;
+            lg[h][lane * PL + i] = w;
+            sm += w;
+        }}
+        const float tot = simd_sum(sm);
+        if (lane == 0u) {{
+            const size_t e = ((size_t(g * G + h) * NT + t) * NC + c) * 2;
+            stat[e] = m > -INFINITY ? m * M_LOG2E_F : -FLT_MAX;      // in log2 units, as mlx-lm's kernel
+            stat[e + 1] = tot;
+        }}
+    }}
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // P.V: thread n takes value dim n
+    float o[G];
+#pragma unroll
+    for (int h = 0; h < G; h++) o[h] = 0.0f;
+    for (uint pk = 0u; pk < uint(CH); pk++) {{
+        const int ix = sp[pk];
+        if (ix < 0) continue;
+        const float vv = float(vbase[size_t(ix) * HD + n]);
+#pragma unroll
+        for (int h = 0; h < G; h++) o[h] = fma(lg[h][pk], vv, o[h]);
+    }}
+#pragma unroll
+    for (int h = 0; h < G; h++) part[((size_t(g * G + h) * NT + t) * NC + c) * HD + n] = o[h];
+"""
+
+
+# part [heads, T, chunks, 256]: sum of 2^(logit - m) * value over a chunk's picks;
+# stat [heads, T, chunks, 2]: m (the chunk's max logit, in log2 units; -FLT_MAX
+# for a chunk without picks) and the sum of the weights.
+_ATT_MERGE = """
+    constexpr int HD = 256;
+    const uint d = thread_position_in_grid.x;
+    const uint th = thread_position_in_grid.y;    // head * T + t
+    float top = -FLT_MAX;
+    for (int c = 0; c < NC; c++) top = max(top, stat[(th * NC + c) * 2]);
+    float z = 0.0f;
+    float acc = 0.0f;
+    for (int c = 0; c < NC; c++) {
+        const float w = metal::precise::exp2(stat[(th * NC + c) * 2] - top);
+        z = fma(w, stat[(th * NC + c) * 2 + 1], z);
+        acc = fma(w, part[(size_t(th) * NC + c) * HD + d], acc);
+    }
+    a[th * HD + d] = static_cast<T>(acc / z);
+"""
+
+ATT_CHUNK = 128   # picks per threadgroup of the "lanes" kernel
+_CONST: Dict[Tuple, mx.array] = {}
+
+
+def att_sparse(q, keys, values, sel, meta, *, scale: float, impl: str | None = None, chunk: int = ATT_CHUNK):
+    """Attention of each query over its selected rows of the KV cache.
+
+    ``q`` [1, heads, T, 256] (``att_in``); ``keys`` / ``values``: the cache
+    buffers [1, kv heads, rows, 256] (whole, not sliced: a slice would be
+    copied); ``sel`` int32 [T, W] from ``idx_select`` (-1: no key; every query
+    needs at least one); ``meta`` uint32 [3] with ``meta[2] = rows``. Returns
+    the output [1, heads, T, 256] in ``q``'s dtype, as SDPA would. ``impl``:
+    "matrix" or "lanes" (see above); default: "matrix" when available.
+    """
+    _, NH, T, HD = q.shape
+    NKV, W, dt = keys.shape[1], sel.shape[1], q.dtype
+    assert HD == 256 and NH == 8 * NKV and keys.dtype == dt == values.dtype
+    km = _matrix_kernel() if impl in (None, "matrix") else None
+    if impl == "matrix" and km is None:
+        raise ValueError("att_sparse: mlx-lm's sparse attention kernel is not the one the edits were written for")
+    if km is not None:
+        assert W % HD == 0
+        NC = W // HD
+        unused = _CONST.setdefault(("unused", dt), mx.zeros((64,), dt))
+        sc = _CONST.setdefault(("scale", scale), mx.array([scale], mx.float32))
+        part, stat = km(
+            inputs=[q.reshape(NH, T, HD), unused, keys.reshape(-1, HD), unused, values.reshape(-1, HD), sel, sc],
+            template=[("T", dt), ("R", HD), ("RP", 0), ("TOPK", W), ("WN", 8), ("G", NH // NKV), ("KVH", NKV),
+                      ("SEPV", True)],
+            grid=(HD, T * NKV * NC, 1), threadgroup=(HD, 1, 1),
+            output_shapes=[(NH, T, NC, HD), (NH, T, NC, 2)], output_dtypes=[mx.float32, mx.float32])
+    else:
+        assert W % chunk == 0 and chunk % 32 == 0
+        NC = W // chunk
+        part, stat = _kernel("att_sparse", ["q", "keys", "values", "sel", "meta"], ["part", "stat"],
+                             _att_sparse_source(scale))(
+            inputs=[q, keys, values, sel, meta],
+            template=[("T", dt), ("NT", T), ("G", NH // NKV), ("NKV", NKV), ("NC", NC), ("W", W), ("CH", chunk)],
+            grid=(HD, T * NKV * NC, 1), threadgroup=(HD, 1, 1),
+            output_shapes=[(NH, T, NC, HD), (NH, T, NC, 2)], output_dtypes=[mx.float32, mx.float32])
+    (a,) = _kernel("att_merge", ["part", "stat"], ["a"], _ATT_MERGE)(
+        inputs=[part, stat], template=[("T", dt), ("NC", NC)],
+        grid=(HD, NH * T, 1), threadgroup=(HD, 1, 1), output_shapes=[(1, NH, T, HD)], output_dtypes=[dt])
+    return a

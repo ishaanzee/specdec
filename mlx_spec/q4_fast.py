@@ -8,14 +8,19 @@ dependent stages instead of ~60 small ops::
     hc_down -> hc_up -> [gdn_in | in_proj_z] -> gdn_rec -> gdn_out
             -> hc_down -> hc_up -> moe_in -> moe_route -> moe_expert_in -> moe_out
 
-Attention layers keep mlx-lm's attention (KV cache, indexer) between the same
-mixer and MoE kernels. Results equal the stock modules up to bf16 rounding (the
-kernels compute in fp32 and round only stored values); the recurrent state
-update is bit-identical to mlx-lm's kernel, so rollback replays with it.
+Attention layers keep mlx-lm's caches (KV cache, indexer cache) between the
+same mixer and MoE kernels: ``att_in`` -> attention -> ``att_out``. Up to the
+indexer's token budget the attention is MLX's SDPA; past it, ``idx_score`` ->
+``idx_select`` pick each query's keys and ``att_sparse`` reads them (stock
+mlx-lm: ~40 small ops for the selection and a kernel sized for prefill). Results
+equal the stock modules up to bf16 rounding (the kernels compute in fp32 and
+round only stored values); the recurrent state update is bit-identical to
+mlx-lm's kernel, so rollback replays with it.
 """
 
 from __future__ import annotations
 
+import os
 from typing import List
 
 import mlx.core as mx
@@ -26,6 +31,8 @@ from . import q4_kernels as K
 from .model import ForwardOutput
 
 MAX_T = 6
+# past the indexer budget: the selection kernels (Q4_SPARSE=0: mlx-lm's attention, for comparisons)
+SPARSE = os.environ.get("Q4_SPARSE", "1") != "0"
 
 
 def _q(m):
@@ -131,9 +138,13 @@ class _Att:
     """An attention layer: mixer -> attention -> mixer -> MoE.
 
     While the context fits the indexer's token budget (no sparse selection) the
-    attention itself runs on ``att_in`` / ``att_out`` around MLX's SDPA; the KV
-    and indexer caches are updated exactly as mlx-lm does, so a longer context
-    just continues on the stock attention.
+    attention itself runs on ``att_in`` / ``att_out`` around MLX's SDPA. Past
+    the budget ``att_in`` also gives the indexer's queries, ``idx_score`` and
+    ``idx_select`` pick each query's keys as ``QSAIndexer`` does (ties between
+    equal scores go to the earlier block; mlx-lm's argpartition leaves them
+    open) and ``att_sparse`` reads the picked rows. The KV and indexer caches
+    are updated exactly as mlx-lm does in both cases, so passes on either path
+    and on stock mlx-lm can follow each other.
     """
 
     def __init__(self, layer):
@@ -157,6 +168,21 @@ class _Att:
             self.q, self.k, self.v, self.i, self.o = (_q(m) for m in (*projs, attn.o_proj))
             self.f_in = mx.compile(self._in)
             self.f_post = mx.compile(self._post_fused)
+        # what the selection kernels assume: whole threadgroups of indexer queries in att_in, the
+        # indexer rotated like the attention, 8 heads per kv head in att_sparse
+        irope = ind.rope
+        self.sparse = (
+            self.fused and attn.sparse_attention and attn.sparse_prefill_fused
+            and ind.q_layernorm.group_size is None
+            and (ind.n_heads * ind.head_dim) % attn.head_dim == 0
+            and ind.index_qk_proj.weight.shape[0] == (ind.n_heads + 1) * ind.head_dim
+            and (irope.dims, irope.base, irope.traditional, irope.scale) == (rope.dims, rope.base, False, 1.0)
+            and getattr(irope, "_freqs", None) is None
+            and attn.n_heads == 8 * attn.n_kv_heads
+        )
+        if self.sparse:
+            self.f_in_s = mx.compile(self._in_sparse)
+            self.f_sparse = mx.compile(self._sparse)
 
     def _post(self, h, o, aux):
         h = K.hc_inject(h, o, aux)
@@ -177,8 +203,33 @@ class _Att:
         x, aux = self.hc_m(h)
         return self.moe(x, h, aux)
 
+    def _in_sparse(self, h, off):
+        attn = self.attn
+        x, aux = self.hc_a(h)
+        q, sg, k, v, ik, iq = K.att_in(
+            x, self.q, self.k, self.v, self.i, attn.q_norm.weight, attn.k_norm.weight, off,
+            n_heads=attn.n_heads, n_kv=attn.n_kv_heads, rope_dims=attn.rope.dims, rope_base=attn.rope.base,
+            eps=attn.q_norm.eps, iq_norm=attn.indexer.q_layernorm.weight)
+        return q, sg, k, v, ik, iq, aux
+
+    def _sparse(self, h, sg, aux, q, iq, keys, values, block_keys, meta):
+        """Selection, attention over the picked keys, output projection, MoE.
+        ``keys`` / ``values`` / ``block_keys``: the cache buffers with this pass's
+        rows; ``meta``: (cache length in front of the pass, block columns of the
+        indexer buffer, rows of the KV buffers)."""
+        attn, ind = self.attn, self.attn.indexer
+        sel = K.idx_select(K.idx_score(iq, block_keys, meta, ratio=ind.compress_ratio), meta,
+                           topk=ind.block_topk, ratio=ind.compress_ratio)
+        # the whole buffers: indexing or slicing one copies it (130 MB per layer at 64k tokens)
+        a = K.att_sparse(q, keys, values, sel, meta, scale=attn.scale)
+        return self._post_fused(h, a, sg, aux)
+
     def can_fuse(self, c, T: int) -> bool:
         return self.fused and type(c[0]) is KVCache and c[0].offset + T <= self.attn.indexer.token_budget
+
+    def can_sparse(self, c, T: int) -> bool:
+        return (SPARSE and self.sparse and type(c[0]) is KVCache and type(c[1]) is KVCache
+                and c[0].offset == c[1].offset and c[0].offset + T > self.attn.indexer.token_budget)
 
     def __call__(self, h, mask, c, off=None):
         """h [T, hc * d]; ``c``: CacheList(KV cache, indexer cache). ``off`` (uint32
@@ -196,6 +247,13 @@ class _Att:
             return self.f_post(h, a, sg, aux)
         if off is not None:
             raise ValueError("q4_fast: a position override needs the fused attention path")
+        if self.can_sparse(c, T):
+            n0 = kv.offset
+            q, sg, k, v, ik, iq, aux = self.f_in_s(h, mx.array([n0], mx.uint32))
+            kv.update_and_fetch(k, v)
+            attn.indexer._update_cache(ik, idx, None)
+            meta = mx.array([n0, idx.values.shape[2] // attn.indexer.compress_ratio, kv.keys.shape[2]], mx.uint32)
+            return self.f_sparse(h, sg, aux, q, iq, kv.keys, kv.values, idx.values, meta)
         x, aux = self.pre(h)
         o = attn(x[None], mask, c)
         return self.post(h, o.reshape(T, -1), aux)
