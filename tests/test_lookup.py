@@ -72,6 +72,8 @@ def test_policy_learns_and_follows_a_copy():
     # a round whose emitted tokens all matched: the next proposal at the following source index is a streak
     pol.update([7, 8, 9, 10, 11], 20, 100, [7, 8, 9], used=True, n_sent=2, n_acc=2)
     assert pol.kind(20, 103) == "streak" and pol.kind(20, 104) == "long"
+    assert pol.depth(5, "streak") >= 4          # at the prior (0.95 per token) the fifth draft does not pay yet
+    pol.q["streak"] = [1.0] * pol.DEPTH
     assert pol.depth(5, "streak") == pol.DEPTH
     # a miss ends the streak
     pol.update([7, 8, 9], 20, 103, [7, 3], used=True, n_sent=3, n_acc=1)

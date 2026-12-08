@@ -105,6 +105,15 @@ def _qw(x, bits: int = 8, group: int = 64) -> QW:
 _KERNELS: Dict[Tuple, object] = {}
 
 
+def TOKEN_CHUNK(T: int) -> int:
+    """Tokens a matvec kernel takes through its inner loop at once. With the inputs
+    and accumulators of 6 tokens live the kernels ran out of registers (gdn_in: 378
+    -> 751 us from 5 to 6 rows); from 6 on they take the tokens in groups and unpack
+    each weight once per group (6 rows: 437 us). At 5 rows one group is still the
+    faster way (378 against 493 us for 3 + 2)."""
+    return T if T <= 5 else 3 if T == 6 else 4
+
+
 def _kernel(name: str, inputs, outputs, source: str):
     key = (name, source)
     k = _KERNELS.get(key)
@@ -909,31 +918,39 @@ def _gdn_in_source(eps_norm: float, inv_scale: float, replay: bool) -> str:
         for (int blk = 0; blk < D / BLOCK; blk++) {{
             const int kk = blk * BLOCK + int(lane) * V;
             const int grp = ab ? kk / 64 : kk / GQ;
-            float xv[NT][V];
-            float xs[NT];
+            // TC tokens at a time (see TOKEN_CHUNK): the inputs of all NT do not fit in registers past 4
 #pragma unroll
-            for (int t = 0; t < NT; t++) {{
-                xs[t] = 0.0f;
+            for (int t0 = 0; t0 < NT; t0 += TC) {{
+                float xv[TC][V];
+                float xs[TC];
 #pragma unroll
-                for (int i = 0; i < V; i++) {{
-                    xv[t][i] = float(x[t * D + kk + i]);
-                    xs[t] += xv[t][i];
+                for (int tt = 0; tt < TC; tt++) {{
+                    xs[tt] = 0.0f;
+                    if (t0 + tt < NT) {{
+#pragma unroll
+                        for (int i = 0; i < V; i++) {{
+                            xv[tt][i] = float(x[(t0 + tt) * D + kk + i]);
+                            xs[tt] += xv[tt][i];
+                        }}
+                    }}
                 }}
-            }}
 #pragma unroll
-            for (int r = 0; r < R; r++) {{
-                float wq[V];
-                if (ab) q4_unpack8<8>(wp + size_t(row0 + r) * (D / 4), kk, wq);     // a / b stay 8-bit group 64
-                else q4_unpack8<BQ>(wp + size_t(row0 + r) * (D * BQ / 32), kk, wq);
-                const int ng = ab ? D / 64 : D / GQ;
-                float sc = float(sp[(row0 + r) * ng + grp]);
-                float bi = float(bp[(row0 + r) * ng + grp]);
+                for (int r = 0; r < R; r++) {{
+                    float wq[V];
+                    if (ab) q4_unpack8<8>(wp + size_t(row0 + r) * (D / 4), kk, wq);     // a / b stay 8-bit group 64
+                    else q4_unpack8<BQ>(wp + size_t(row0 + r) * (D * BQ / 32), kk, wq);
+                    const int ng = ab ? D / 64 : D / GQ;
+                    float sc = float(sp[(row0 + r) * ng + grp]);
+                    float bi = float(bp[(row0 + r) * ng + grp]);
 #pragma unroll
-                for (int t = 0; t < NT; t++) {{
-                    float d = 0.0f;
+                    for (int tt = 0; tt < TC; tt++) {{
+                        if (t0 + tt < NT) {{
+                            float d = 0.0f;
 #pragma unroll
-                    for (int i = 0; i < V; i++) d = fma(xv[t][i], wq[i], d);
-                    red[t][r] += sc * d + bi * xs[t];
+                            for (int i = 0; i < V; i++) d = fma(xv[tt][i], wq[i], d);
+                            red[t0 + tt][r] += sc * d + bi * xs[tt];
+                        }}
+                    }}
                 }}
             }}
         }}
@@ -1056,7 +1073,7 @@ def gdn_in(x, qkv_w, a_w, b_w, conv_state, convw, A_log, dt_bias, *, n_k: int = 
     outs = ["q", "k", "v", "g", "beta", "conv_new", "qkv"]
     shapes = [(1, T, n_k, dk), (1, T, n_k, dk), (1, T, n_v, dk), (1, T, n_v), (1, T, n_v), (1, ks - 1, CD), (T, CD)]
     dtypes = [dt, dt, dt, mx.float32, dt, dt, dt]
-    tmpl = [("T", dt), ("NT", T), ("D", D), ("CD", CD), ("KS", ks), ("HK", n_k), ("HV", n_v),
+    tmpl = [("T", dt), ("NT", T), ("TC", TOKEN_CHUNK(T)), ("D", D), ("CD", CD), ("KS", ks), ("HK", n_k), ("HV", n_v),
             ("BQ", qkv_w.bits), ("GQ", qkv_w.group)]
     if replay is not None:
         ins += list(replay)
@@ -1227,29 +1244,36 @@ _GDN_OUT = _IDS + """
     for (int blk = 0; blk < KU / BLOCK; blk++) {
         const int k = blk * BLOCK + int(lane) * V;
         const int g = k / GO;
-        float xv[NT][V];
-        float xs[NT];
 #pragma unroll
-        for (int t = 0; t < NT; t++) {
-            xs[t] = 0.0f;
+        for (int t0 = 0; t0 < NT; t0 += TC) {      // TC tokens at a time (see TOKEN_CHUNK)
+            float xv[TC][V];
+            float xs[TC];
 #pragma unroll
-            for (int i = 0; i < V; i++) {
-                xv[t][i] = float(u[t * KU + k + i]);
-                xs[t] += xv[t][i];
+            for (int tt = 0; tt < TC; tt++) {
+                xs[tt] = 0.0f;
+                if (t0 + tt < NT) {
+#pragma unroll
+                    for (int i = 0; i < V; i++) {
+                        xv[tt][i] = float(u[(t0 + tt) * KU + k + i]);
+                        xs[tt] += xv[tt][i];
+                    }
+                }
             }
-        }
 #pragma unroll
-        for (int r = 0; r < R; r++) {
-            float sc = float(scales[(n0 + r) * (KU / GO) + g]);
-            float bi = float(biases[(n0 + r) * (KU / GO) + g]);
-            float wq[8];
-            q4_unpack8<BO>(w + size_t(n0 + r) * (KU * BO / 32), k, wq);
+            for (int r = 0; r < R; r++) {
+                float sc = float(scales[(n0 + r) * (KU / GO) + g]);
+                float bi = float(biases[(n0 + r) * (KU / GO) + g]);
+                float wq[8];
+                q4_unpack8<BO>(w + size_t(n0 + r) * (KU * BO / 32), k, wq);
 #pragma unroll
-            for (int t = 0; t < NT; t++) {
-                float d = 0.0f;
+                for (int tt = 0; tt < TC; tt++) {
+                    if (t0 + tt < NT) {
+                        float d = 0.0f;
 #pragma unroll
-                for (int i = 0; i < V; i++) d = fma(xv[t][i], wq[i], d);
-                red[t][r] += sc * d + bi * xs[t];
+                        for (int i = 0; i < V; i++) d = fma(xv[tt][i], wq[i], d);
+                        red[t0 + tt][r] += sc * d + bi * xs[tt];
+                    }
+                }
             }
         }
     }
@@ -1277,8 +1301,8 @@ def gdn_out(u, out_w, h, aux, *, lowrank: int = 256, hc: int = 4):
     out_w = _qw(out_w)
     (hn,) = _kernel("gdn_out", ["u", "w", "scales", "biases", "h", "aux"], ["hn"], _GDN_OUT)(
         inputs=[u, *out_w[:3], h, aux],
-        template=[("T", h.dtype), ("NT", T), ("KU", KU), ("D", KD // hc), ("HC", hc), ("LR", lowrank),
-                  ("AUXW", aux.shape[1]), ("NSG", 2), ("BO", out_w.bits), ("GO", out_w.group)],
+        template=[("T", h.dtype), ("NT", T), ("TC", TOKEN_CHUNK(T)), ("KU", KU), ("D", KD // hc), ("HC", hc),
+                  ("LR", lowrank), ("AUXW", aux.shape[1]), ("NSG", 2), ("BO", out_w.bits), ("GO", out_w.group)],
         output_shapes=[(T, KD)], output_dtypes=[h.dtype], **_grid(KD // hc // 4))
     return hn
 
@@ -1315,7 +1339,12 @@ def _att_in_source(eps: float, log_base: float, iq: bool = False) -> str:
     // The 8 rows in two passes of 4: 8 rows' accumulators for every token at
     // once made the kernel ~25% slower per byte than the 4-row kernels.
     constexpr int RP = 4;
-    float pv[NT][R];
+    const bool plain = kind == 1 || kind == 3 || kind == 4;     // stored as projected; the others are normed
+    threadgroup float vals[NT][HD];
+    threadgroup float ssq[NT][HD / R];
+    float sqa[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) sqa[t] = 0.0f;
     for (int pass = 0; pass < R / RP; pass++) {{
         float red[NT][RP];
 #pragma unroll
@@ -1327,73 +1356,69 @@ def _att_in_source(eps: float, log_base: float, iq: bool = False) -> str:
             for (int blk = 0; blk < D / BLOCK; blk++) {{
                 const int kk = blk * BLOCK + int(lane) * V;
                 const int grp = kk / GA;
-                float xv[NT][V];
-                float xs[NT];
 #pragma unroll
-                for (int t = 0; t < NT; t++) {{
-                    xs[t] = 0.0f;
+                for (int t0 = 0; t0 < NT; t0 += TC) {{      // TC tokens at a time (see TOKEN_CHUNK)
+                    float xv[TC][V];
+                    float xs[TC];
 #pragma unroll
-                    for (int i = 0; i < V; i++) {{
-                        xv[t][i] = float(x[t * D + kk + i]);
-                        xs[t] += xv[t][i];
+                    for (int tt = 0; tt < TC; tt++) {{
+                        xs[tt] = 0.0f;
+                        if (t0 + tt < NT) {{
+#pragma unroll
+                            for (int i = 0; i < V; i++) {{
+                                xv[tt][i] = float(x[(t0 + tt) * D + kk + i]);
+                                xs[tt] += xv[tt][i];
+                            }}
+                        }}
                     }}
-                }}
 #pragma unroll
-                for (int r = 0; r < RP; r++) {{
-                    float wq[V];
-                    q4_unpack8<BA>(wp + size_t(rbase + r) * (D * BA / 32), kk, wq);
-                    float sc = float(sp[(rbase + r) * (D / GA) + grp]);
-                    float bi = float(bp[(rbase + r) * (D / GA) + grp]);
+                    for (int r = 0; r < RP; r++) {{
+                        float wq[V];
+                        q4_unpack8<BA>(wp + size_t(rbase + r) * (D * BA / 32), kk, wq);
+                        float sc = float(sp[(rbase + r) * (D / GA) + grp]);
+                        float bi = float(bp[(rbase + r) * (D / GA) + grp]);
 #pragma unroll
-                    for (int t = 0; t < NT; t++) {{
-                        float d = 0.0f;
+                        for (int tt = 0; tt < TC; tt++) {{
+                            if (t0 + tt < NT) {{
+                                float d = 0.0f;
 #pragma unroll
-                        for (int i = 0; i < V; i++) d = fma(xv[t][i], wq[i], d);
-                        red[t][r] += sc * d + bi * xs[t];
+                                for (int i = 0; i < V; i++) d = fma(xv[tt][i], wq[i], d);
+                                red[t0 + tt][r] += sc * d + bi * xs[tt];
+                            }}
+                        }}
                     }}
                 }}
             }}
         }}
-        // the projections as a separate matvec would store them
+        // the pass's 4 rows, as a separate matvec would store them; kept nowhere else (8 rows of
+        // every token in registers is what made 6 tokens cost twice 5)
 #pragma unroll
-        for (int t = 0; t < NT; t++)
+        for (int t = 0; t < NT; t++) {{
 #pragma unroll
-            for (int r = 0; r < RP; r++) pv[t][pass * RP + r] = float(static_cast<T>(simd_sum(red[t][r])));
-    }}
-
-    if (kind == 1 || kind == 3 || kind == 4) {{
-        if (lane == 0 && !idle) {{
-#pragma unroll
-            for (int t = 0; t < NT; t++) {{
-#pragma unroll
-                for (int r = 0; r < R; r++) {{
-                    const int e = e0 + r;
-                    if (kind == 1) sg[t * NH * HD + hd * HD + e] = q4_sigmoid(pv[t][r]);
-                    else if (kind == 3) v[(hd * NT + t) * HD + e] = static_cast<T>(pv[t][r]);
-                    else ik[t * IK + e] = static_cast<T>(pv[t][r]);
+            for (int r = 0; r < RP; r++) {{
+                const float o = float(static_cast<T>(simd_sum(red[t][r])));
+                const int e = e0 + pass * RP + r;
+                if (lane == 0 && !idle) {{
+                    if (kind == 1) sg[t * NH * HD + hd * HD + e] = q4_sigmoid(o);
+                    else if (kind == 3) v[(hd * NT + t) * HD + e] = static_cast<T>(o);
+                    else if (kind == 4) ik[t * IK + e] = static_cast<T>(o);
+                    else {{
+                        vals[t][e] = o;
+                        sqa[t] = fma(o, o, sqa[t]);
+                    }}
                 }}
             }}
         }}
-        return;
     }}
+    if (plain) return;
 
     // q / k{Q(" / indexer queries")}: RMS norm over the head, then RoPE on the first RD features
-    threadgroup float vals[NT][HD];
-    threadgroup float ssq[NT][HD / R];
     // the head's features inside the threadgroup: [h0, h0 + NW)
     const int NW = {Q("kind == 5 ? IK : ", "")}HD;
     const int h0 = e0 / NW * NW;
     if (lane == 0) {{
 #pragma unroll
-        for (int t = 0; t < NT; t++) {{
-            float sq = 0.0f;
-#pragma unroll
-            for (int r = 0; r < R; r++) {{
-                vals[t][e0 + r] = pv[t][r];
-                sq = fma(pv[t][r], pv[t][r], sq);
-            }}
-            ssq[t][sgi] = sq;
-        }}
+        for (int t = 0; t < NT; t++) ssq[t][sgi] = sqa[t];
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane != 0) return;
@@ -1466,8 +1491,8 @@ def att_in(x, q_w, k_w, v_w, i_w, q_norm, k_norm, offset, *, n_heads: int = 16, 
     return _kernel("att_in_iq" if iq_norm is not None else "att_in", names, outs,
                    _att_in_source(eps, math.log(rope_base), iq_norm is not None))(
         inputs=inputs,
-        template=[("T", dt), ("NT", T), ("D", D), ("NH", n_heads), ("NKV", n_kv), ("RD", rope_dims),
-                  ("IQ", iq), ("IK", index_key_dim), ("BA", fmt[0]), ("GA", fmt[1])],
+        template=[("T", dt), ("NT", T), ("TC", TOKEN_CHUNK(T)), ("D", D), ("NH", n_heads), ("NKV", n_kv),
+                  ("RD", rope_dims), ("IQ", iq), ("IK", index_key_dim), ("BA", fmt[0]), ("GA", fmt[1])],
         grid=(32, 32 * n_tg, 1), threadgroup=(32, 32, 1), output_shapes=shapes, output_dtypes=dtypes)
 
 
@@ -1485,30 +1510,37 @@ _ATT_OUT = _IDS + """
     for (int blk = 0; blk < KU / BLOCK; blk++) {
         const int k = blk * BLOCK + int(lane) * V;
         const int g = k / GO;
-        float xv[NT][V];
-        float xs[NT];
 #pragma unroll
-        for (int t = 0; t < NT; t++) {
-            xs[t] = 0.0f;
+        for (int t0 = 0; t0 < NT; t0 += TC) {      // TC tokens at a time (see TOKEN_CHUNK)
+            float xv[TC][V];
+            float xs[TC];
 #pragma unroll
-            for (int i = 0; i < V; i++) {
-                // attention output [heads, T, head_dim] times sigmoid(gate) [T, heads * head_dim]
-                xv[t][i] = float(a[(blk * NT + t) * BLOCK + lane * V + i]) * gate[t * KU + k + i];
-                xs[t] += xv[t][i];
+            for (int tt = 0; tt < TC; tt++) {
+                xs[tt] = 0.0f;
+                if (t0 + tt < NT) {
+#pragma unroll
+                    for (int i = 0; i < V; i++) {
+                        // attention output [heads, T, head_dim] times sigmoid(gate) [T, heads * head_dim]
+                        xv[tt][i] = float(a[(blk * NT + t0 + tt) * BLOCK + lane * V + i]) * gate[(t0 + tt) * KU + k + i];
+                        xs[tt] += xv[tt][i];
+                    }
+                }
             }
-        }
 #pragma unroll
-        for (int r = 0; r < R; r++) {
-            float sc = float(scales[(n0 + r) * (KU / GO) + g]);
-            float bi = float(biases[(n0 + r) * (KU / GO) + g]);
-            float wq[8];
-            q4_unpack8<BO>(w + size_t(n0 + r) * (KU * BO / 32), k, wq);
+            for (int r = 0; r < R; r++) {
+                float sc = float(scales[(n0 + r) * (KU / GO) + g]);
+                float bi = float(biases[(n0 + r) * (KU / GO) + g]);
+                float wq[8];
+                q4_unpack8<BO>(w + size_t(n0 + r) * (KU * BO / 32), k, wq);
 #pragma unroll
-            for (int t = 0; t < NT; t++) {
-                float d = 0.0f;
+                for (int tt = 0; tt < TC; tt++) {
+                    if (t0 + tt < NT) {
+                        float d = 0.0f;
 #pragma unroll
-                for (int i = 0; i < V; i++) d = fma(xv[t][i], wq[i], d);
-                red[t][r] += sc * d + bi * xs[t];
+                        for (int i = 0; i < V; i++) d = fma(xv[tt][i], wq[i], d);
+                        red[t0 + tt][r] += sc * d + bi * xs[tt];
+                    }
+                }
             }
         }
     }
@@ -1538,8 +1570,8 @@ def att_out(a, gate, o_w, h, aux, *, lowrank: int = 256, hc: int = 4):
     o_w = _qw(o_w)
     (hn,) = _kernel("att_out", ["a", "gate", "w", "scales", "biases", "h", "aux"], ["hn"], _ATT_OUT)(
         inputs=[a, gate, *o_w[:3], h, aux],
-        template=[("T", h.dtype), ("NT", T), ("KU", H * HD), ("D", KD // hc), ("HC", hc), ("LR", lowrank),
-                  ("AUXW", aux.shape[1]), ("NSG", 2), ("BO", o_w.bits), ("GO", o_w.group)],
+        template=[("T", h.dtype), ("NT", T), ("TC", TOKEN_CHUNK(T)), ("KU", H * HD), ("D", KD // hc), ("HC", hc),
+                  ("LR", lowrank), ("AUXW", aux.shape[1]), ("NSG", 2), ("BO", o_w.bits), ("GO", o_w.group)],
         output_shapes=[(T, KD)], output_dtypes=[h.dtype], **_grid(KD // hc // 4))
     return hn
 

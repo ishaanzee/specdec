@@ -10,9 +10,9 @@ whether it was sent or not, so learning that lookup does not work on a text
 costs nothing).
 
 The costs behind the decisions, in units of a one-row pass: ``PASS[T]`` for a
-pass of T rows (measured: ~+0.23 per row up to 5 rows, then the gated-delta
-kernels fall off a cliff at 6, so 4 drafts is the deepest that pays) and a
-draft-head step ``HEAD``.
+pass of T rows (measured; a row costs more the more there are, so even a copy
+that is always right gains little past 5 drafts) and a draft-head step
+``HEAD``.
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
-# pass time by rows, relative to one row (28.7 / 35.2 / 41.8 / 47.9 / 57.9 / 86.2 ms, notes/qwen4.md)
-PASS = (0.0, 1.0, 1.23, 1.46, 1.67, 2.02, 3.0)
+# pass time by rows, relative to one row (25.6 / 31.0 / 35.3 / 41.7 / 49.3 / 58.1 ms, notes/qwen4.md)
+PASS = (0.0, 1.0, 1.21, 1.38, 1.63, 1.93, 2.27)
 HEAD = 0.12    # a chained draft-head step, ~4 ms
 
 
@@ -109,11 +109,12 @@ class LookupPolicy:
     """
 
     LONG = 12
-    DEPTH = 4      # drafts: a 5-row pass
+    DEPTH = 5      # drafts: a 6-row pass, the most the kernels take (q4_fast.MAX_T)
+    MARGIN = 1.08
 
     def __init__(self):
         # short matches start below what pays: they have to earn it in the scoring first
-        self.q = {"short": [0.4] * self.DEPTH, "long": [0.8] * self.DEPTH, "streak": [0.95] * self.DEPTH}
+        self.q = {"short": [0.4] * self.DEPTH, "long": [0.7] * self.DEPTH, "streak": [0.95] * self.DEPTH}
         self.a2 = 0.6          # second MTP draft: sent and accepted, given the first was accepted
         self.expect = -1       # source index a continuing copy would have this round
         self.rounds = self.sent = self.accepted = 0
@@ -129,8 +130,9 @@ class LookupPolicy:
         if p1 is not None:
             q[0] = max(q[0], p1)
         first = q[0]
-        # two MTP drafts: the head's second step, and its first when it has not been asked yet
-        best_j, best_v = 0, (1.0 + first + first * self.a2) / (PASS[3] + HEAD * (2 if p1 is None else 1))
+        # two MTP drafts: the head's second step, and its first when it has not been asked yet.
+        # MARGIN: the estimates are rough, and near break-even a wrong copy costs rows
+        best_j, best_v = 0, self.MARGIN * (1.0 + first + first * self.a2) / (PASS[3] + HEAD * (2 if p1 is None else 1))
         e, p = 1.0, 1.0
         for j in range(1, min(n_cont, self.DEPTH) + 1):
             p *= q[j - 1]

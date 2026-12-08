@@ -479,27 +479,63 @@ at 60k tokens, 3.6 ms to index a 60k prompt) and proposes what followed;
 - In a streak (the last proposal was right in everything checkable and this
   one continues at the same source) the head is not asked at all; its rows are
   fed in one batch when the streak ends.
-- Depth is 4 drafts, not 5: a pass costs 28.7 / 35.2 / 41.8 / 47.9 / 57.9 /
-  **86.2** ms for 1-6 rows (GPU ~40% busy). `gdn_in` goes from 378 to 751 us
-  and `gdn_out` from 229 to 352 us (call + sync) between 5 and 6 rows: their
-  per-token accumulators stop fitting in registers. With 5 drafts the rewrite
-  below ran at 63 tok/s instead of 76. Fixing the kernels for 6+ rows would
-  put streaks near 100 tok/s (a straight line gives ~62 ms for 6 rows).
+- The 6-row cliff. A pass cost 28.7 / 35.2 / 41.8 / 47.9 / 57.9 / **86.2** ms
+  for 1-6 rows (GPU ~40% busy): `gdn_in` went from 378 to 751 us and `gdn_out`
+  from 229 to 352 us (call + sync) between 5 and 6 rows, and `att_in` /
+  `att_out` have the same inner loop. With the inputs and accumulators of 6
+  tokens live they ran out of registers. From 6 rows on they now take the
+  tokens in groups (`q4_kernels.TOKEN_CHUNK`: 3 + 3, weights unpacked once per
+  group; `att_in` also stores each pass's 4 rows instead of holding 8 per
+  token): `gdn_in` 437 us at 6 rows. At 5 rows one group stays faster (378
+  against 493 us for 3 + 2).
+- Pass times after that, quiet GPU: 25.6 / 31.0 / 35.3 / 41.7 / 49.3 / 58.1 ms
+  for 1-6 rows, and 70.7 / 75.3 ms for 7 / 8 (with `MAX_T` raised in a test).
+  A row costs more the more there are (6 ms for the 2nd, ~9 for the 6th: 0.5 GB
+  of expert reads each, plus the matvecs' per-token work), so a copy that is
+  always right gets 5 / 49.3 = 101 tokens per second of passes at 5 rows, 103
+  at 6 and 106 at 8. Lookup depth is 5 drafts (`MAX_T` = 6); going to 8 rows is
+  not worth the kernel variants.
 
-500 tokens, lookup off / on alternating, best of 2, chain-tuned head:
+400 tokens, lookup off / on alternating, best of 2, chain-tuned head, quiet GPU:
 
 | turn | off | on | tokens per round | lookup drafts accepted |
 |---|---|---|---|---|
-| rewrite a 95-line file with a rename | 60.1 | 75.7 (+26%) | 2.96 -> 4.81 | 389/391 |
-| edit tool reply (old_string / new_string) | 59.7 | 64.5 (+8%) | 2.98 -> 3.47 | 242/277 |
-| quote + explain | 51.7 | 51.7 | 2.45 -> 2.50 | 62/84 |
-| review with quoted lines | 50.4 | 50.9 | 2.35 -> 2.48 | 104/135 |
-| explanation, prose, new code (no copying) | 52.2 / 43.0 / 56.8 | 52.1 / 43.1 / 57.0 | unchanged | 18/38 in total |
+| rewrite a 95-line file with a rename | 71.5 | 93.3 (+31%) | 2.99 -> 5.56 | 319/322 |
+| edit tool reply (old_string / new_string) | 66.5 | 73.8 (+11%) | 2.96 -> 3.36 | 160/202 |
+| review with quoted lines | 56.5 | 58.6 (+4%) | 2.26 -> 2.35 | 70/80 |
+| quote + explain | 60.6 | 61.3 (+1%) | 2.42 -> 2.45 | 33/54 |
+| six turns that do not copy | 45.7-66.6 | -4% to +11% | unchanged | 29/74 in total |
+
+The turns that do not copy differ by run-to-run noise: the prose turn had no
+lookup round at all and measured +10%, and four of the six texts diverge between
+the runs (different pass sizes round differently at near-ties). The policy
+needs a copy's expected value to beat the MTP drafts' by 8% (`MARGIN`), so
+near break-even it stays with MTP.
 
 Through the HTTP server the rewrite ran at 74.8 tok/s greedy and 73.2 at
-temperature 0.7 (lookup drafts are verified like any other draft, so sampling
-stays exact). `--no-lookup` turns it off; `timings` reports `lookup_rounds`,
-`lookup_n`, `lookup_n_accepted`.
+temperature 0.7 with depth 4 (lookup drafts are verified like any other
+draft, so sampling stays exact). `--no-lookup` turns it off; `timings` reports
+`lookup_rounds`, `lookup_n`, `lookup_n_accepted`.
+
+### A copy-pointer attention head (measured, not used)
+
+The last attention layer's head 14 points at what is copied next: where its
+largest attention weight is >= 0.5, the token at that position is the next
+token 95% / 95% / 86% of the time (file rewrite / edit reply / quote +
+explain), and four tokens from there are accepted 3.7 / 3.5 / 2.8 deep. It
+finds sources the suffix lookup has no match for yet: 43 and 52 of 446
+positions in the edit and quote turns. (The first attention layer's head 1 does
+the same one step earlier: it points at the previous occurrence of the current
+token.)
+
+As a draft source it adds little on top of lookup: a round-by-round simulation
+on the greedy text with the measured pass and head-step costs
+(`scripts/q4_pointer_sim.py`) gives rewrite 91.7 -> 96.1 tok/s, edit 81.4 ->
+83.8, quote 58.4 -> 60.1, review 60.3 -> 60.2, and -1 to -2% on two turns that
+do not copy (there the confident pointer is right only 54-61% of the time).
++3-5% on copy-heavy turns for a kernel in the last layer and a third proposal
+source: not built. What it would be good for is deciding when a copy starts
+and ends, if lookup's misses at those points ever matter.
 
 ## Kernel plan as written before the work (2026-12-04)
 

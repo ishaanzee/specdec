@@ -207,7 +207,7 @@ def run_gdn_in(w, x, conv_state, replay=None):
     return K.gdn_in(x, w["qkv"], w["a"], w["b"], conv_state, w["conv"], w["A_log"], w["dt_bias"], replay=replay)
 
 
-@pytest.mark.parametrize("T", [1, 2, 5])
+@pytest.mark.parametrize("T", [1, 2, 5, 6])
 @pytest.mark.parametrize("fmt", FORMATS)
 def test_gdn_in(T, fmt):
     w = gdn_weights(fmt)
@@ -226,12 +226,12 @@ def test_gdn_in(T, fmt):
     assert mx.array_equal(conv_new[0], ci[-(KS - 1):])
 
 
+@pytest.mark.parametrize("T", [4, 6])
 @pytest.mark.parametrize("fmt", FORMATS)
-def test_gdn_rec_and_out(fmt):
+def test_gdn_rec_and_out(fmt, T):
     from mlx_lm.kernels.gated_delta import gated_delta_kernel
 
     w = gdn_weights(fmt)
-    T = 4
     x = bf(mx.random.normal((T, D)) * 0.5)
     cs = bf(mx.random.normal((KS - 1, CD)) * 2)
     q, k, v, g, beta, _, _ = run_gdn_in(w, x, cs)
@@ -282,7 +282,7 @@ def test_deferred_rollback(n_keep):
 
 
 # ---------------------------------------------------------------- attention
-@pytest.mark.parametrize("T", [1, 3, 4])
+@pytest.mark.parametrize("T", [1, 3, 4, 5, 6])
 @pytest.mark.parametrize("fmt", [(8, 64), (6, 64), (5, 64), (4, 32)])
 def test_attention(T, fmt):
     NH, NKV, HD, IKD = 16, 2, 256, 128
