@@ -582,6 +582,31 @@ Session starts (`opencode run` with a one-word task, wall time incl. opencode):
 
 What is left on the reading side is raw speed (~500 tok/s) for tool results.
 
+### opencode settings against the same task (2026-12-07)
+
+The two-file endpoint task again (opencode 1.19.3, one run each, prefix store
+off so every session reads its whole system prompt; opencode samples, so single
+runs vary):
+
+| setup | system prompt | tokens read | reading | generated | wall |
+|---|---|---|---|---|---|
+| defaults | 11,377 | 47,699 | 96.8 s | 1,365 in 18.7 s | 122 s |
+| + AGENTS.md "grep first, read ranges" | 11,573 | 39,365 | 77.1 s | 1,730 in 24.6 s | 105 s |
+| + todowrite, task, webfetch, skill off | 5,533 | 41,188 | 79.9 s | 1,166 in 16.1 s | 98 s |
+| + tools off + strict read rules | ~5,600 | 30,099 | 62.6 s | 5,122 in 70.6 s | 140 s |
+
+- The ten tool definitions are 5,217 tokens (bash 1,331, task 867, todowrite
+  659, read 477, edit 462, webfetch 329, grep 311, write 300, glob 266, skill
+  165). A project or global `"tools": {"todowrite": false, ...}` removes the
+  definitions, and opencode then also drops its todo / subagent guidance: the
+  instruction block goes from 6,243 to 2,223 tokens.
+- The soft instruction was followed in one run (one file whole, the other in
+  windows) and ignored in the next. The strict one was followed (grep, then
+  16 windows) and was slower: 32 requests instead of 8, and what it saved in
+  reading it spent on generating tool calls. For a change that touches much of
+  a file, reading the file once is close to optimal.
+- `tool_output.max_lines` (documented for newer versions) does nothing here.
+
 ### Raw reading speed: where a 512-token chunk goes (2026-12-07)
 
 One linear layer on a 512-token chunk, each part alone (ms; rate where it is a
