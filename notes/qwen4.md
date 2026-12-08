@@ -606,6 +606,12 @@ runs vary):
   reading it spent on generating tool calls. For a change that touches much of
   a file, reading the file once is close to optimal.
 - `tool_output.max_lines` (documented for newer versions) does nothing here.
+- Set up: an agent `local` in `~/.config/opencode/opencode.jsonc` (`"agent":
+  {"local": {"mode": "primary", "model": "qwen4-local/qwen4", "tools":
+  {"todowrite": false, "task": false, "webfetch": false, "skill": false}}}`),
+  used with `opencode --agent local` (or Tab in the TUI). It keeps opencode's
+  own prompt: 5,240 tokens against 11,281 for the default `build` agent, which
+  is unchanged for other models.
 
 ### Raw reading speed: where a 512-token chunk goes (2026-12-07)
 
