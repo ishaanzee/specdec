@@ -35,6 +35,7 @@ from typing import Callable, List, Optional
 import mlx.core as mx
 
 from . import q4_fast, qwen4
+from .lookup import LookupPolicy, SuffixLookup
 from . import server as S
 
 DEFAULT_MODEL = str(Path(__file__).resolve().parent.parent / "models/qwen4-unc-oq4e")
@@ -74,8 +75,11 @@ class Q4Engine:
 
     def __init__(self, spec: qwen4.Q4Spec, head: qwen4.Q4MTPHead, tokenizer, eos, k: int = 2,
                  conf: float = 0.35, vocab: int = 65536, max_context: int = 65536, max_snapshots: int = 6,
-                 max_slots: int = 2, keep_warm: float = 1800.0):
+                 max_slots: int = 2, keep_warm: float = 1800.0, lookup: bool = True):
         self.spec, self.head, self.tokenizer = spec, head, tokenizer
+        # prompt lookup: drafts copied from the context when the text repeats it (lookup.py)
+        self.lookup = lookup
+        self.lk, self.lk_policy = SuffixLookup(), LookupPolicy()
         self.eos = set(eos)
         self.k, self.max_context, self.max_snapshots = k, max_context, max_snapshots
         self.max_slots = max_slots
@@ -312,6 +316,11 @@ class Q4Engine:
             self._store()
             return res
         last = self._pick(last_logits, sp)
+        lk, pol = (self.lk, self.lk_policy) if self.lookup and self.k > 0 else (None, None)
+        if lk:
+            lk.start(prompt)
+            lk.extend([last])
+            pol.expect = -1
         d = self.d
         d.pend_h, d.pend_tok, d.n_chain, d.consumed = self.h_last[None], [], 0, False
         t1 = time.perf_counter()
@@ -327,7 +336,23 @@ class Q4Engine:
                 res.cancelled = True
                 break
             kk = min(self.k, max_new - len(res.tokens) - 1)
-            drafts = d.draft(last, kk).astype(mx.uint32)
+            # what followed the longest earlier occurrence of the text's end
+            cont, mlen, src = lk.find(min(kk and pol.DEPTH, max_new - len(res.tokens) - 1)) if lk else ([], 0, -1)
+            from_lk = False
+            if cont and pol.kind(mlen, src) == "streak":
+                # the model has been copying from here: no need to ask the head
+                j = pol.depth(len(cont), "streak")
+                if j:
+                    drafts, from_lk = mx.array(cont[:j], mx.uint32), True
+            if not from_lk:
+                def first(d1, p1):
+                    # the head agrees with the first copied token: maybe send the copy instead of its drafts
+                    if cont[0] != d1:
+                        return None
+                    j = pol.depth(len(cont), pol.kind(mlen, src), p1)
+                    return cont[:j] if j else None
+                drafts = d.draft(last, kk, first if cont else None).astype(mx.uint32)
+                from_lk = d.alt
             out = self.spec.forward(mx.concatenate([mx.array([last], mx.uint32), drafts]), self.cache)
             if sample:
                 # exact speculative sampling with a deterministic proposal: accept draft i w.p. p_i(d_i)
@@ -360,6 +385,13 @@ class Q4Engine:
             res.rounds += 1
             res.draft_n += len(drafts)
             res.draft_accepted += n
+            if lk:
+                pol.update(cont, mlen, src, new, from_lk, len(drafts), n)
+                lk.extend(new)
+                if from_lk:
+                    res.lookup_rounds += 1
+                    res.lookup_n += len(drafts)
+                    res.lookup_accepted += n
             new = new[: max_new - len(res.tokens)]
             res.tokens += new
             last = nxt
@@ -598,6 +630,7 @@ def add_args(p: argparse.ArgumentParser):
                    "see notes/qwen4.md)")
     p.add_argument("--k", type=int, default=2, help="MTP drafts per round (0: plain decoding)")
     p.add_argument("--conf", type=float, default=0.35, help="draft confidence gate")
+    p.add_argument("--no-lookup", action="store_true", help="no drafts copied from the context (prompt lookup)")
     p.add_argument("--mtp-head", default="auto", help='replacement MTP head tensors (scripts/q4_fetch_head.py); '
                    '"auto": models/mtp-heads/qwen4-chaintuned-v3.safetensors when present, "stock": the checkpoint\'s')
     p.add_argument("--vocab", type=int, default=65536, help="rows of the draft head")
@@ -644,7 +677,7 @@ def build_engine(a) -> Q4Engine:
         if isinstance(i, int) and i >= 0:
             eos.add(i)
     eng = Q4Engine(spec, head, tok, eos, k=a.k, conf=a.conf, vocab=a.vocab, max_context=a.max_context,
-                   max_snapshots=a.snapshots, max_slots=a.slots, keep_warm=a.keep_warm)
+                   max_snapshots=a.snapshots, max_slots=a.slots, keep_warm=a.keep_warm, lookup=not a.no_lookup)
     if not a.no_warmup:
         # compiles the kernel variants (1-3 rows, with and without a rollback) before the first request
         ids = tok.encode("<|im_start|>user\nCount from one to twenty in words.<|im_end|>\n<|im_start|>assistant\n"

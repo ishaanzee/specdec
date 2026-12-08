@@ -179,6 +179,9 @@ class GenResult:
     gen_s: float
     draft_n: int = 0
     draft_accepted: int = 0
+    lookup_rounds: int = 0      # rounds whose drafts were copied from the context
+    lookup_n: int = 0
+    lookup_accepted: int = 0
     rounds: int = 0
     hit_eos: bool = False
     stopped: bool = False  # on_tokens asked to stop (stop string)
@@ -200,6 +203,10 @@ class GenResult:
         if self.draft_n:
             t["draft_n"] = self.draft_n
             t["draft_n_accepted"] = self.draft_accepted
+        if self.lookup_rounds:
+            t["lookup_rounds"] = self.lookup_rounds
+            t["lookup_n"] = self.lookup_n
+            t["lookup_n_accepted"] = self.lookup_accepted
         return t
 
     def usage(self):

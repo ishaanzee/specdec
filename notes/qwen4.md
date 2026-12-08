@@ -462,6 +462,45 @@ were right; ranks over the full output layer.
   below ~5 rows per pass (arXiv 2610.34440; ours dedups from 2 rows); training
   further on this trunk from the tuned head (FastMTP recipe).
 
+## Prompt lookup in the server (2026-12-07)
+
+Agent turns copy: a rewritten file, an edit tool's old / new strings, quoted
+code. `mlx_spec/lookup.py`: `SuffixLookup` finds the longest earlier occurrence
+of the text's end (3 to 32 tokens; one vector compare over the context, 14 us
+at 60k tokens, 3.6 ms to index a 60k prompt) and proposes what followed;
+`LookupPolicy` decides per round.
+
+- Entering a copy: the head makes its first draft as always; if it equals the
+  first copied token, the copy is sent instead of the head's second draft when
+  its expected tokens per time are higher. Acceptance of the i-th copied token
+  is tracked per kind of match (short, >= 12 tokens, streak) and every proposal
+  is scored against what was emitted, sent or not, so text where lookup fails
+  costs nothing to find out.
+- In a streak (the last proposal was right in everything checkable and this
+  one continues at the same source) the head is not asked at all; its rows are
+  fed in one batch when the streak ends.
+- Depth is 4 drafts, not 5: a pass costs 28.7 / 35.2 / 41.8 / 47.9 / 57.9 /
+  **86.2** ms for 1-6 rows (GPU ~40% busy). `gdn_in` goes from 378 to 751 us
+  and `gdn_out` from 229 to 352 us (call + sync) between 5 and 6 rows: their
+  per-token accumulators stop fitting in registers. With 5 drafts the rewrite
+  below ran at 63 tok/s instead of 76. Fixing the kernels for 6+ rows would
+  put streaks near 100 tok/s (a straight line gives ~62 ms for 6 rows).
+
+500 tokens, lookup off / on alternating, best of 2, chain-tuned head:
+
+| turn | off | on | tokens per round | lookup drafts accepted |
+|---|---|---|---|---|
+| rewrite a 95-line file with a rename | 60.1 | 75.7 (+26%) | 2.96 -> 4.81 | 389/391 |
+| edit tool reply (old_string / new_string) | 59.7 | 64.5 (+8%) | 2.98 -> 3.47 | 242/277 |
+| quote + explain | 51.7 | 51.7 | 2.45 -> 2.50 | 62/84 |
+| review with quoted lines | 50.4 | 50.9 | 2.35 -> 2.48 | 104/135 |
+| explanation, prose, new code (no copying) | 52.2 / 43.0 / 56.8 | 52.1 / 43.1 / 57.0 | unchanged | 18/38 in total |
+
+Through the HTTP server the rewrite ran at 74.8 tok/s greedy and 73.2 at
+temperature 0.7 (lookup drafts are verified like any other draft, so sampling
+stays exact). `--no-lookup` turns it off; `timings` reports `lookup_rounds`,
+`lookup_n`, `lookup_n_accepted`.
+
 ## Kernel plan as written before the work (2026-12-04)
 
 Measured T=1 block times (40 layers, isolated): MoE 12 ms (floor 7.6), attention

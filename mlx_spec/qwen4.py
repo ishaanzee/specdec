@@ -833,8 +833,12 @@ class Q4MTPDrafter:
             mx.eval(self.cache.state)
             self.pend_h, self.pend_tok = hs[-1:], []
 
-    def draft(self, last: int, k: int) -> mx.array:
+    def draft(self, last: int, k: int, first=None) -> mx.array:
+        """``first`` (confidence-gated mode): called with the first draft and the
+        head's probability for it; a list it returns is sent as the round's
+        drafts instead of the head's further ones (``self.alt`` tells)."""
         self.n_chain = 0
+        self.alt = False
         if k <= 0:
             self.consumed = False
             return EMPTY
@@ -858,6 +862,13 @@ class Q4MTPDrafter:
             lg = self._logits(g)[0].astype(mx.float32)
             d = self._argmax(lg)
             p = mx.exp(mx.max(lg, axis=-1) - mx.logsumexp(lg, axis=-1))
+            if i == 0 and first is not None:
+                mx.eval(d, p)
+                alt = first(d.item(), p.item())
+                if alt:
+                    self.alt = True
+                    self.conf_log = [p.item()]
+                    return mx.array(alt, mx.uint32)
             if i + 1 < k:  # start the next step now; it is dropped if we stop here
                 g, multi = self.head(self.embed(d[None].astype(mx.int32)), multi, self.cache)
                 mx.async_eval(g, multi)

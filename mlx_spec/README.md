@@ -251,6 +251,8 @@ request then waits up to a minute.
 - `q4_fast.py`: wires them per layer; `install(spec)` switches `Q4Spec.forward`
   to them for short passes, prefill stays on mlx-lm's ops.
 - `q4_io.py`: the n-gram table's row reads in C (built with `cc` on first use).
+- `lookup.py`: prompt-lookup drafts for the server (copied from the context when the
+  text repeats it: +26% on a file rewrite, nothing lost elsewhere).
 - `qwen4.py`: loader (`load`), in-memory requantization (`requantize`), rollback
   caches, MTP head and drafters, `fused_generate` (drafting and accept/reject
   on the GPU, one sync per round).
