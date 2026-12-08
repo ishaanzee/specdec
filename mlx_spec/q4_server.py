@@ -40,7 +40,10 @@ from . import server as S
 
 DEFAULT_MODEL = str(Path(__file__).resolve().parent.parent / "models/qwen4-unc-oq4e")
 DEFAULT_TOK = str(Path(__file__).resolve().parent.parent / "models/qwen4-tok")
-PREFILL_STEP = 512
+# Tokens per prefill pass. 1024 reads 5% faster than 512 (542 against 517 tok/s on a 28k
+# prompt: with twice the rows per expert the sorted expert gather runs at 3.9 instead of
+# 2.9 TFLOPS) for 0.8 GB more memory while reading; 2048 is no faster.
+PREFILL_STEP = 1024
 # MLX keeps freed buffers (and keeps them wired). A long prefill leaves GBs of
 # them on top of the 22 GB of weights and the machine starts swapping: requests
 # then stall for ~40 s. Decoding only reuses small buffers.
@@ -146,7 +149,9 @@ class Q4Engine:
 
     def __init__(self, spec: qwen4.Q4Spec, head: qwen4.Q4MTPHead, tokenizer, eos, k: int = 2,
                  conf: float = 0.35, vocab: int = 65536, max_context: int = 65536, max_snapshots: int = 6,
-                 max_slots: int = 2, keep_warm: float = 1800.0, lookup: bool = True, max_prefixes: int = 2):
+                 max_slots: int = 2, keep_warm: float = 1800.0, lookup: bool = True, max_prefixes: int = 2,
+                 prefill_step: int = PREFILL_STEP):
+        self.prefill_step = prefill_step
         self.spec, self.head, self.tokenizer = spec, head, tokenizer
         self.prefixes: List[_Prefix] = []
         self.max_prefixes = max_prefixes
@@ -456,10 +461,10 @@ class Q4Engine:
         cuts = sorted({x for x in (S0, B, L, *extra) if x is not None and P < x <= L})
         s, logits = P, None
         while s < L:
-            e = min(s + PREFILL_STEP, next(c for c in cuts if c > s))
+            e = min(s + self.prefill_step, next(c for c in cuts if c > s))
             if e < L:
                 # the next chunk's n-gram rows come off the SSD while the GPU runs this one
-                self.spec.ahead(prompt[max(0, e - 4):e], prompt[e:min(e + PREFILL_STEP, next(c for c in cuts if c > e))])
+                self.spec.ahead(prompt[max(0, e - 4):e], prompt[e:min(e + self.prefill_step, next(c for c in cuts if c > e))])
             out = self.spec.forward(mx.array(prompt[s:e], mx.uint32), self.cache, last_logits_only=True)
             self.spec.commit(self.cache, e - s)
             # head pairs (hidden_{i-1}, token_i) for the tokens of this chunk
@@ -525,7 +530,7 @@ class Q4Engine:
         if P < L:
             extra = self._extra_cuts(prompt, P, S0) if params.cache_prompt else set()
             last_logits = self._prefill(prompt, P, L, B, S0, extra, params.cache_prompt)
-            if L - P >= PREFILL_STEP:
+            if L - P >= 512:
                 mx.clear_cache()  # chunk-sized buffers (up to CACHE_LIMIT) that decoding never reuses
         res = S.GenResult([], L, P, 0.0, 0.0)
         if max_new <= 0:
@@ -852,6 +857,8 @@ def add_args(p: argparse.ArgumentParser):
                    '"auto": models/mtp-heads/qwen4-chaintuned-v3.safetensors when present, "stock": the checkpoint\'s')
     p.add_argument("--vocab", type=int, default=65536, help="rows of the draft head")
     p.add_argument("--snapshots", type=int, default=6, help="prompt-cache snapshots kept per slot (~65 MB each)")
+    p.add_argument("--prefill-chunk", type=int, default=PREFILL_STEP, help="tokens per prompt-reading pass "
+                   "(512: 5%% slower, 0.8 GB less memory while reading)")
     p.add_argument("--prefixes", type=int, default=2, help="long system prompts kept for new conversations "
                    "(~0.5 GB each for opencode's 11k tokens; 0: none)")
     p.add_argument("--prefix-files", type=int, default=4, help="of those, how many are also kept on disk "
@@ -899,7 +906,7 @@ def build_engine(a) -> Q4Engine:
             eos.add(i)
     eng = Q4Engine(spec, head, tok, eos, k=a.k, conf=a.conf, vocab=a.vocab, max_context=a.max_context,
                    max_snapshots=a.snapshots, max_slots=a.slots, keep_warm=a.keep_warm, lookup=not a.no_lookup,
-                   max_prefixes=a.prefixes)
+                   max_prefixes=a.prefixes, prefill_step=a.prefill_chunk)
     if a.prefixes > 0 and a.prefix_files > 0:
         import hashlib
 

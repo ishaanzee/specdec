@@ -582,6 +582,45 @@ Session starts (`opencode run` with a one-word task, wall time incl. opencode):
 
 What is left on the reading side is raw speed (~500 tok/s) for tool results.
 
+### Raw reading speed: where a 512-token chunk goes (2026-12-07)
+
+One linear layer on a 512-token chunk, each part alone (ms; rate where it is a
+matmul; this GPU's bf16 GEMM at the qkv shape: 3.24 ms, 5.31 TFLOPS):
+
+| part | ms | rate |
+|---|---|---|
+| in_proj_qkv 2048 -> 8192 (6-bit) | 3.57 | 4.81 TFLOPS |
+| in_proj_z, out_proj (6-bit) | 1.86 + 1.89 | 4.6 TFLOPS |
+| the two mixers (norm 0.39, down 0.77, up 0.70 each) | 3.62 | 2.8-3.1 (GEMM at that shape: 2.86) |
+| 8 experts per token (4-bit, sorted gather) | 9.07 | 2.84 TFLOPS |
+| shared expert | 0.98 | 3.29 TFLOPS |
+| weighted sum of the experts + shared | 1.45 | |
+| recurrence (512 steps in sequence) | 1.36 | |
+| conv over time + norms + gates, gated norm, inject, router, top-8 | 0.76 + 0.84 + 0.47 + 0.56 | |
+| the compiled layer as it runs | 22.8 | 3.0 TFLOPS over 68 GFLOP |
+
+- The dense projections are at 87-90% of a plain GEMM: MLX's quantized matmul
+  is not the problem (dequantizing first and using a GEMM: 3.50 ms, no gain).
+- The experts are the one part well under the GEMM rate, 40% of the layer.
+  MLX's `gather_qmm` reaches GEMM rates when one group has >= 32 rows of one
+  expert (4.6-5.0 TFLOPS; 1.3 TFLOPS for 2-8 rows, 2.5 for 16). Regrouping the
+  rows by expert in 32s (one sync per layer for the routing) was tried on real
+  activations: 65-77% of the rows of a 1024-token chunk fall in full groups,
+  the output is bit-identical, and it is 5-7% **slower**: with sorted, skewed
+  routing the one-row-per-group path already gets 3.9 TFLOPS at 1024 tokens,
+  and the gathers and the sync eat the rest. Not kept.
+- What that showed instead: the experts get cheaper per token with more rows
+  per expert (8.70 / 7.34 / 6.59 ms per 512 tokens in chunks of 512 / 1024 /
+  2048), and the whole read is fastest at 1024: 472 / 529 / 550 / 548 tok/s
+  for chunks of 256 / 512 / 1024 / 2048 on a 9k prompt, 517 -> 542 on 28k,
+  for 0.8 GB more peak memory (23.5 -> 24.3 GB). The server reads in chunks of
+  1024 now (`--prefill-chunk`).
+- What is left is not one thing: ~6 ms per layer of elementwise glue (weighted
+  sum, norms, gates, inject, recurrence) that kernels sized for prefill could
+  perhaps halve, and the experts' last 20% to the GEMM rate, which needs a
+  grouped quantized GEMM of its own. I would put both together at ~10% for a
+  lot of kernel work; nothing found that changes the picture.
+
 ## Kernel plan as written before the work (2026-12-04)
 
 Measured T=1 block times (40 layers, isolated): MoE 12 ms (floor 7.6), attention
