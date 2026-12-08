@@ -235,6 +235,7 @@ OLLAMA_HOST=127.0.0.1:8082 ollama run qwen4              # the ollama CLI as a c
 .venv/bin/python tests/smoke_q4_server.py                # against the running server
 .venv/bin/python tests/long_q4_server.py                 # 6k / 20k / 60k-token prompts (a few minutes)
 .venv/bin/python scripts/q4_fetch_head.py                # chain-tuned MTP head (80 MB download, +7% decode)
+scripts/gpu.py .venv/bin/python scripts/q4_prefix_check.py   # kept system prompts: what is read, same output
 ```
 
 It keeps two conversations cached (the 30 gated-delta states are snapshotted at
@@ -251,6 +252,9 @@ request then waits up to a minute.
 - `q4_fast.py`: wires them per layer; `install(spec)` switches `Q4Spec.forward`
   to them for short passes, prefill stays on mlx-lm's ops.
 - `q4_io.py`: the n-gram table's row reads in C (built with `cc` on first use).
+- `q4_server.py` keeps long system prompts apart from the conversations (`--prefixes`, and on
+  disk in `~/.cache/mlx_spec/prefixes`, `--prefix-files`): a new opencode session in a folder
+  seen before starts in 1-3 s instead of 25, also after a restart.
 - `lookup.py`: prompt-lookup drafts for the server (copied from the context when the
   text repeats it: +26% on a file rewrite, nothing lost elsewhere).
 - `qwen4.py`: loader (`load`), in-memory requantization (`requantize`), rollback

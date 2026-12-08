@@ -537,6 +537,51 @@ do not copy (there the confident pointer is right only 54-61% of the time).
 source: not built. What it would be good for is deciding when a copy starts
 and ends, if lookup's misses at those points ever matter.
 
+## Where an opencode session's time goes; kept system prompts (2026-12-07)
+
+Two real `opencode run` tasks against the server, per request from its log
+(tokens read / from cache / generated):
+
+| task | requests | read | from cache | generated | model time |
+|---|---|---|---|---|---|
+| two options in two ~80-line files, README, compile check | 14 | 15.7k in 32.6 s | 189k | 2969 in 42.3 s (70 tok/s) | reading 43% |
+| an endpoint across a 1000- and a 700-line file | 8 | 42.8k in 91.0 s | 229k | 1381 in 19.5 s (71 tok/s) | reading 82% |
+
+- Follow-up requests are served from the cache as they should (16-160 new
+  tokens each). What is read is the system prompt once (11.3k tokens, 21.7 s)
+  and the tool results: a 2.6k-token file 5.5 s, both big files in one go
+  30.7k tokens, 66.6 s. So the split depends on the files; with small ones
+  generation is 80% of what follows the system prompt.
+- The system prompt was read again at the start of every session. Its 11,262
+  tokens in front of the first user turn are identical for sessions in one
+  folder and identical up to token 7,146 (the line with the folder name)
+  across folders, but they lived only in a conversation slot, which the next
+  two conversations evict (opencode's title request has its own prompt).
+
+`_Prefix` in `q4_server.py`: a system prompt of >= 2048 tokens is kept apart
+from the conversations: copies of the attention caches' rows (28 KB per token),
+the MTP head's, and snapshots at its end, at the starts of its messages
+(opencode: 5,217, after the tools block) and where it stopped matching a prompt
+kept before. A new conversation starts from a copy; the rows and snapshots of
+one prefix come from one read, so a restart continues bit for bit like that
+read (`scripts/q4_prefix_check.py`; against a read with other chunk boundaries
+the text can differ at a near-tie, as with any change of pass sizes). Two are
+kept in memory (`--prefixes`, ~0.5 GB each), four on disk
+(`--prefix-files`, `~/.cache/mlx_spec/prefixes`, written between requests,
+keyed to the checkpoint files, requantization and head), so they survive a
+restart.
+
+Session starts (`opencode run` with a one-word task, wall time incl. opencode):
+
+| | before | now |
+|---|---|---|
+| first ever | 25 s | 26 s |
+| first in another folder | 25 s | 14 s (reads 6,066 tokens: from the tools block on) |
+| first in a third folder | 25 s | 9 s (4,137 tokens: from the folder line on) |
+| a folder seen before, also after a server restart | 25 s | 1-3 s (19 tokens) |
+
+What is left on the reading side is raw speed (~500 tok/s) for tool results.
+
 ## Kernel plan as written before the work (2026-12-04)
 
 Measured T=1 block times (40 layers, isolated): MoE 12 ms (floor 7.6), attention

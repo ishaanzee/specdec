@@ -46,6 +46,12 @@ PREFILL_STEP = 512
 # then stall for ~40 s. Decoding only reuses small buffers.
 CACHE_LIMIT = 1 << 30
 MIN_REUSE = 32  # tokens a cached prefix must have to be reused
+# A system prompt of at least this many tokens is also kept apart from the conversations
+# (``_Prefix``): opencode sends the same 11k tokens of tools and instructions at the start of
+# every session, and a conversation slot that held them is gone as soon as two other
+# conversations have come by.
+MIN_PREFIX = 2048
+SNAP_GAP = 256   # no extra snapshot closer than this to one that exists
 
 
 @dataclass
@@ -55,6 +61,71 @@ class Snapshot:
     logits: mx.array    # [V] logits after tokens[:pos]
     h_last: mx.array    # [hc * d] hidden of token pos - 1 (the MTP head's next pair starts with it)
     sticky: bool = False  # the end of the system prompt: kept when the list is trimmed
+
+
+@dataclass
+class _Prefix:
+    """A system prompt (everything in front of the first user turn) that new
+    conversations start from: its tokens, copies of the attention caches' rows for
+    them and of the MTP head's, and the snapshots inside it. Snapshots sit at its
+    end, at the starts of its messages, and where it stopped matching a prompt
+    kept before it (two sessions in different folders share opencode's prompt up
+    to the line with the folder name; a third one restarts there).
+
+    The rows and the snapshots come from one read: a restart from a snapshot then
+    continues bit for bit like that read. (A snapshot from another read of the
+    same tokens would also be a valid state, but its arithmetic differs in the
+    last bits wherever the chunks were cut differently.)"""
+    tokens: List[int]
+    att: list            # per attention cache: (keys, values, indexer keys, indexer values), rows [:len(tokens)]
+    head: tuple          # the MTP head's cache, rows [:len(tokens) - 1]
+    snaps: List[Snapshot]
+    used: float = 0.0
+    file: Optional[str] = None   # where it is saved (the store survives restarts)
+    dirty: bool = True           # not saved yet, or changed since
+
+
+PREFIX_FORMAT = "1"   # of the files below; change it when a snapshot's or a cache's layout changes
+
+
+def save_prefix(px: _Prefix, path: str, tag: str):
+    arrays = {"tokens": mx.array(px.tokens, mx.int32)}
+    for i, rows in enumerate(px.att):
+        arrays.update({f"att.{i}.{j}": a for j, a in enumerate(rows)})
+    arrays.update({f"head.{j}": a for j, a in enumerate(px.head)})
+    snaps = []
+    for n, s in enumerate(px.snaps):
+        arrays[f"snap.{n}.logits"], arrays[f"snap.{n}.h_last"] = s.logits, s.h_last
+        for c, slots in enumerate(s.lin):
+            arrays.update({f"snap.{n}.lin.{c}.{k}": a for k, a in enumerate(slots) if a is not None})
+        snaps.append([s.pos, s.sticky, [len(slots) for slots in s.lin]])
+    tmp = path + ".tmp.safetensors"
+    mx.save_safetensors(tmp, arrays, {"format": PREFIX_FORMAT, "tag": tag, "snaps": json.dumps(snaps),
+                                      "att": str(len(px.att))})
+    os.replace(tmp, path)
+
+
+def prefix_index(path: str, tag: str):
+    """(tokens, snapshot positions) of a saved prefix, or None if it is not one of this model's."""
+    try:
+        arrays, meta = mx.load(path, return_metadata=True)
+        if meta.get("format") != PREFIX_FORMAT or meta.get("tag") != tag:
+            return None
+        return arrays["tokens"].tolist(), [s[0] for s in json.loads(meta["snaps"])]
+    except Exception:
+        return None
+
+
+def load_prefix(path: str) -> _Prefix:
+    arrays, meta = mx.load(path, return_metadata=True)
+    att = [tuple(arrays[f"att.{i}.{j}"] for j in range(4)) for i in range(int(meta["att"]))]
+    head = tuple(arrays[f"head.{j}"] for j in range(4))
+    snaps = []
+    for n, (pos, sticky, sizes) in enumerate(json.loads(meta["snaps"])):
+        lin = [[arrays.get(f"snap.{n}.lin.{c}.{k}") for k in range(size)] for c, size in enumerate(sizes)]
+        snaps.append(Snapshot(pos, lin, arrays[f"snap.{n}.logits"], arrays[f"snap.{n}.h_last"], bool(sticky)))
+    mx.eval(att, head, [(s.logits, s.h_last, s.lin) for s in snaps])
+    return _Prefix(arrays["tokens"].tolist(), att, head, snaps, time.monotonic(), path, False)
 
 
 class _Slot:
@@ -75,8 +146,12 @@ class Q4Engine:
 
     def __init__(self, spec: qwen4.Q4Spec, head: qwen4.Q4MTPHead, tokenizer, eos, k: int = 2,
                  conf: float = 0.35, vocab: int = 65536, max_context: int = 65536, max_snapshots: int = 6,
-                 max_slots: int = 2, keep_warm: float = 1800.0, lookup: bool = True):
+                 max_slots: int = 2, keep_warm: float = 1800.0, lookup: bool = True, max_prefixes: int = 2):
         self.spec, self.head, self.tokenizer = spec, head, tokenizer
+        self.prefixes: List[_Prefix] = []
+        self.max_prefixes = max_prefixes
+        # saved prefixes: {file: (tokens, snapshot positions)}; ``prefix_store`` sets these
+        self.prefix_dir, self.prefix_tag, self.max_prefix_files, self.disk = None, "", 0, {}
         # prompt lookup: drafts copied from the context when the text repeats it (lookup.py)
         self.lookup = lookup
         self.lk, self.lk_policy = SuffixLookup(), LookupPolicy()
@@ -109,6 +184,51 @@ class Q4Engine:
     def idle(self):
         if self.keep_warm < 0 or time.monotonic() - self.last_used < self.keep_warm:
             mx.eval(self._one + 1)
+        if self.prefix_dir is not None:   # between requests: a new or changed system prompt goes to disk
+            for px in self.prefixes:
+                if px.dirty:
+                    self._save_prefix(px)
+                    break
+
+    def prefix_store(self, directory, tag: str, max_files: int = 4):
+        """Keep the system prompts in ``directory`` too, so that they survive a restart
+        and more of them than fit in memory stay one file read away. ``tag`` names the
+        model the states belong to (weights, requantization, head)."""
+        self.prefix_dir, self.prefix_tag, self.max_prefix_files = Path(directory), tag, max_files
+        self.prefix_dir.mkdir(parents=True, exist_ok=True)
+        self.disk = {}
+        for f in sorted(self.prefix_dir.glob("*.safetensors"), key=lambda f: f.stat().st_mtime):
+            if not f.name.endswith(".tmp.safetensors"):
+                ix = prefix_index(str(f), tag)
+                if ix is not None:
+                    self.disk[str(f)] = ix
+
+    def _save_prefix(self, px: _Prefix):
+        import hashlib
+
+        if px.file is None:
+            h = hashlib.sha1((self.prefix_tag + ",".join(map(str, px.tokens))).encode()).hexdigest()[:16]
+            px.file = str(self.prefix_dir / f"{h}.safetensors")
+        try:
+            save_prefix(px, px.file, self.prefix_tag)
+            self.disk[px.file] = (list(px.tokens), [s.pos for s in px.snaps])
+        except Exception as e:   # a full disk must not take the server down
+            print(f"[serve] could not save a system prompt: {e}", file=sys.stderr, flush=True)
+        px.dirty = False
+        loaded = {p.file for p in self.prefixes}
+        old = sorted((f for f in self.disk if f not in loaded and os.path.exists(f)), key=os.path.getmtime)
+        while len(self.disk) > self.max_prefix_files and old:
+            f = old.pop(0)
+            os.remove(f)
+            del self.disk[f]
+
+    def _keep_prefix(self, px: _Prefix):
+        self.prefixes.append(px)
+        while len(self.prefixes) > self.max_prefixes:
+            out = min(self.prefixes, key=lambda p: p.used)
+            if out.dirty and self.prefix_dir is not None:
+                self._save_prefix(out)
+            self.prefixes.remove(out)
 
     def _trim_slots(self, need: int):
         """Keep at most ``max_context`` tokens across slots when the active one is
@@ -157,17 +277,45 @@ class Q4Engine:
             self.slots[self.slots.index(self.slot)] = fresh
         self._activate(fresh)
 
-    def _choose_slot(self, prompt, use_cache: bool) -> Optional[Snapshot]:
-        """Activate the slot for ``prompt`` and return its reuse point."""
+    def _choose_slot(self, prompt, use_cache: bool, S0=None) -> Optional[Snapshot]:
+        """Activate the slot for ``prompt`` and return its reuse point. ``S0``: where
+        the prompt's first user turn starts (the end of its system prompt)."""
         self._store()
         best, best_snap = None, None
+        px, px_snap = None, None
         if use_cache:
             for sl in self.slots:
                 sn = self.reuse_point(prompt, sl.tokens, sl.snaps)
                 # a few shared tokens (the template's preamble) are not worth another conversation's cache
                 if sn is not None and sn.pos >= MIN_REUSE and (best_snap is None or sn.pos > best_snap.pos):
                     best, best_snap = sl, sn
-        if best is None:
+            for p in self.prefixes:
+                sn = self.reuse_point(prompt, p.tokens, p.snaps)
+                if sn is not None and (px_snap is None or sn.pos > px_snap.pos):
+                    px, px_snap = p, sn
+            # (not for a conversation that goes on: its slot already reaches past the system prompt)
+            if self.disk and (best_snap is None or S0 is None or best_snap.pos < S0):
+                # a saved one that reaches further than what is in memory
+                loaded, far, far_file = {p.file for p in self.prefixes}, px_snap.pos if px_snap else 0, None
+                for f, (toks, poss) in self.disk.items():
+                    if f in loaded:
+                        continue
+                    lcp = next((i for i, (x, y) in enumerate(zip(toks, prompt)) if x != y), min(len(toks), len(prompt)))
+                    pos = max((q for q in poss if q <= lcp), default=0)
+                    if pos >= far + MIN_REUSE:
+                        far, far_file = pos, f
+                if far_file is not None:
+                    try:
+                        px = load_prefix(far_file)
+                        os.utime(far_file)
+                        self._keep_prefix(px)
+                        px_snap = next(s for s in px.snaps if s.pos == far)
+                    except Exception as e:
+                        print(f"[serve] could not load a saved system prompt: {e}", file=sys.stderr, flush=True)
+                        self.disk.pop(far_file, None)
+        # a kept system prompt that reaches further than any conversation: start from a copy of it
+        from_prefix = px_snap is not None and (best_snap is None or px_snap.pos >= best_snap.pos + MIN_REUSE)
+        if from_prefix or best is None:
             empty = [sl for sl in self.slots if not sl.tokens]
             if empty:
                 best = empty[0]
@@ -177,7 +325,72 @@ class Q4Engine:
             else:
                 best = min(self.slots, key=lambda sl: sl.used)
         self._activate(best)
+        if from_prefix:
+            self._load_prefix(px, px_snap)
+            return px_snap
         return best_snap
+
+    # --------------------------------------------------- kept system prompts
+    @staticmethod
+    def _rows(c, n: int) -> tuple:
+        """Copies of the first ``n`` rows of an attention cache (KV cache, indexer cache)."""
+        return tuple(mx.contiguous(a[..., :n, :]) for a in (c[0].keys, c[0].values, c[1].keys, c[1].values))
+
+    @staticmethod
+    def _set_rows(c, rows: tuple, n: int):
+        # The slot may share these arrays with the prefix: its first append makes its own
+        # buffer (the cache grows by concatenation), so the prefix's rows are never written.
+        for kv, k, v in ((c[0], rows[0], rows[1]), (c[1], rows[2], rows[3])):
+            kv.keys, kv.values, kv.offset = k, v, n
+
+    def _load_prefix(self, px: _Prefix, snap: Snapshot):
+        """Make the active slot hold ``px``'s first ``snap.pos`` tokens (``_restore(snap)``
+        then sets the recurrent states)."""
+        self.reset()
+        P = snap.pos
+        cut = (lambda rows, n: rows) if P == len(px.tokens) else \
+            (lambda rows, n: tuple(mx.contiguous(a[..., :n, :]) for a in rows))
+        it = iter(px.att)
+        for c in self.cache:
+            if not isinstance(c, qwen4.Q4Cache):
+                self._set_rows(c, cut(next(it), P), P)
+        self._set_rows(self.d.cache, cut(px.head, P - 1), P - 1)
+        self.tokens.extend(px.tokens[:P])
+        self.snaps[:] = [s for s in px.snaps if s.pos <= P]
+        px.used = time.monotonic()
+
+    def _freeze(self, P: int):
+        """Keep the system prompt the active slot has just read (its first ``P`` tokens)."""
+        if P < MIN_PREFIX or self.max_prefixes <= 0 or len(self.tokens) != P:
+            return
+        snaps = sorted((s for s in self.snaps if s.pos <= P), key=lambda s: s.pos)[-5:]   # ~65 MB each
+        file = None
+        for px in self.prefixes:
+            if px.tokens == self.tokens:
+                if {s.pos for s in snaps} <= {s.pos for s in px.snaps}:
+                    px.used = time.monotonic()
+                    return
+                # this read has stops the kept one lacks: it replaces it (rows and snapshots as one set)
+                self.prefixes.remove(px)
+                file = px.file
+                break
+        att = [self._rows(c, P) for c in self.cache if not isinstance(c, qwen4.Q4Cache)]
+        head = self._rows(self.d.cache, P - 1)
+        mx.eval(att, head)
+        self._keep_prefix(_Prefix(list(self.tokens), att, head, snaps, time.monotonic(), file))
+
+    def _extra_cuts(self, prompt, P: int, S0) -> set:
+        """Positions in ``prompt[P:S0]`` worth a snapshot when its system prompt is
+        long: the starts of its messages, and the points where it stops matching a
+        kept system prompt (the next prompt that shares that much restarts there)."""
+        if S0 is None or S0 < MIN_PREFIX or self.max_prefixes <= 0 or P >= S0:
+            return set()
+        cuts = {i for i in range(P + SNAP_GAP, S0 - SNAP_GAP) if prompt[i] == self.im_start and i >= MIN_PREFIX // 2}
+        for toks in [px.tokens for px in self.prefixes] + [t for f, (t, _) in self.disk.items()]:
+            c = next((i for i, (a, b) in enumerate(zip(toks, prompt)) if a != b), min(len(toks), len(prompt)))
+            if c < len(toks) and MIN_PREFIX // 2 <= c < S0 - SNAP_GAP and c > P + SNAP_GAP:
+                cuts.add(c)
+        return cuts
 
     def _snapshot(self, logits, sticky: bool = False):
         pos = len(self.tokens)
@@ -234,12 +447,13 @@ class Q4Engine:
             self._shrink(c)
         self.snaps[:] = [s for s in self.snaps if s.pos <= P]
 
-    def _prefill(self, prompt, P, L, B, S0=None):
+    def _prefill(self, prompt, P, L, B, S0=None, extra=(), keep=True):
         """Read ``prompt[P:L]`` in chunks that end at ``S0`` (the first user turn: the
         end of the system prompt and tools, which a new conversation of the same
-        client shares), ``B`` (the last ``<|im_start|>``) and ``L``; snapshot there
-        and feed the MTP head its pairs. Returns the last logits."""
-        cuts = sorted({x for x in (S0, B, L) if x is not None and P < x <= L})
+        client shares), ``B`` (the last ``<|im_start|>``), ``L`` and the ``extra``
+        positions inside the system prompt; snapshot there and feed the MTP head
+        its pairs. Returns the last logits."""
+        cuts = sorted({x for x in (S0, B, L, *extra) if x is not None and P < x <= L})
         s, logits = P, None
         while s < L:
             e = min(s + PREFILL_STEP, next(c for c in cuts if c > s))
@@ -260,7 +474,9 @@ class Q4Engine:
             mx.eval(logits, self.h_last, [c.state for c in self.cache], self.d.cache.state)
             self.tokens += prompt[s:e]
             if e in cuts:
-                self._snapshot(logits, sticky=e == S0)
+                self._snapshot(logits, sticky=e == S0 or e in extra)
+                if e == S0 and keep:
+                    self._freeze(S0)
             s = e
         return logits
 
@@ -296,18 +512,19 @@ class Q4Engine:
 
         mx.synchronize()
         t0 = time.perf_counter()
-        snap = self._choose_slot(prompt, params.cache_prompt)
-        self._restore(snap)
-        P = len(self.tokens)
         S0 = next((i for i in range(1, L - 1) if prompt[i] == self.im_start and prompt[i + 1] == self.user_tok),
                   None) if self.user_tok is not None else None
+        snap = self._choose_slot(prompt, params.cache_prompt, S0)
+        self._restore(snap)
+        P = len(self.tokens)
         # Also snapshot before the generation prompt (the last <|im_start|>): the next
         # turn re-renders this assistant turn and may tokenize its start differently.
         B = max((i for i in range(P + 1, L) if prompt[i] == self.im_start), default=None)
         last_logits = snap.logits if snap is not None and snap.pos == L else None
         self._trim_slots(L)
         if P < L:
-            last_logits = self._prefill(prompt, P, L, B, S0)
+            extra = self._extra_cuts(prompt, P, S0) if params.cache_prompt else set()
+            last_logits = self._prefill(prompt, P, L, B, S0, extra, params.cache_prompt)
             if L - P >= PREFILL_STEP:
                 mx.clear_cache()  # chunk-sized buffers (up to CACHE_LIMIT) that decoding never reuses
         res = S.GenResult([], L, P, 0.0, 0.0)
@@ -635,6 +852,10 @@ def add_args(p: argparse.ArgumentParser):
                    '"auto": models/mtp-heads/qwen4-chaintuned-v3.safetensors when present, "stock": the checkpoint\'s')
     p.add_argument("--vocab", type=int, default=65536, help="rows of the draft head")
     p.add_argument("--snapshots", type=int, default=6, help="prompt-cache snapshots kept per slot (~65 MB each)")
+    p.add_argument("--prefixes", type=int, default=2, help="long system prompts kept for new conversations "
+                   "(~0.5 GB each for opencode's 11k tokens; 0: none)")
+    p.add_argument("--prefix-files", type=int, default=4, help="of those, how many are also kept on disk "
+                   "(~/.cache/mlx_spec/prefixes, ~0.5 GB each; they survive a restart; 0: none)")
     p.add_argument("--slots", type=int, default=2, help="conversations cached at once (KV cache ~25 KB per token each)")
     p.add_argument("--think", action="store_true", help="thinking on unless a request turns it off")
     p.add_argument("--temp", type=float, default=0.0, help="default temperature when a request sets none "
@@ -677,7 +898,16 @@ def build_engine(a) -> Q4Engine:
         if isinstance(i, int) and i >= 0:
             eos.add(i)
     eng = Q4Engine(spec, head, tok, eos, k=a.k, conf=a.conf, vocab=a.vocab, max_context=a.max_context,
-                   max_snapshots=a.snapshots, max_slots=a.slots, keep_warm=a.keep_warm, lookup=not a.no_lookup)
+                   max_snapshots=a.snapshots, max_slots=a.slots, keep_warm=a.keep_warm, lookup=not a.no_lookup,
+                   max_prefixes=a.prefixes)
+    if a.prefixes > 0 and a.prefix_files > 0:
+        import hashlib
+
+        # the saved states belong to these weights as loaded: checkpoint files, requantization, head
+        ident = [str(Path(a.model).resolve()), a.dense, head.tuned or "", PREFIX_FORMAT]
+        ident += [f"{f.name}:{f.stat().st_size}" for f in sorted(Path(a.model).glob("*.safetensors"))]
+        cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "mlx_spec" / "prefixes"
+        eng.prefix_store(cache, hashlib.sha1("|".join(ident).encode()).hexdigest()[:16], a.prefix_files)
     if not a.no_warmup:
         # compiles the kernel variants (1-3 rows, with and without a rollback) before the first request
         ids = tok.encode("<|im_start|>user\nCount from one to twenty in words.<|im_end|>\n<|im_start|>assistant\n"
